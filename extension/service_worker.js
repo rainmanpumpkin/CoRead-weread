@@ -1,93 +1,89 @@
-/**
- * CoRead service worker
- * 拦截 /web/book/chapter/e_{N} 请求，提取章节正文，转发到本地接收端。
- *
- * 实测结论（2026-06-12）：
- * - 章节内容走标准 HTTP fetch，接口为 /web/book/chapter/e_{chapterIdx}
- * - DOM textContent 返回正确汉字，无字体混淆
- * - 无 WebSocket
- */
+const RECEIVER = 'http://127.0.0.1:7239'
+const READER_ORIGIN = 'https://weread.qq.com'
+const sidebarUrl = chrome.runtime.getURL('sidebar.html')
+let occasionalNotes
 
-const RECEIVER = 'http://localhost:7239'
+chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(console.warn)
 
-self.addEventListener('fetch', event => {
-  const url = event.request.url
-  if (!url.includes('weread.qq.com/web/book/chapter/e_')) return
-
-  event.respondWith(
-    fetch(event.request.clone()).then(async response => {
-      try {
-        const cloned = response.clone()
-        const raw = await cloned.text()
-        await extractAndForward(url, raw)
-      } catch (e) {
-        console.warn('[CoRead SW] extract error', e)
-      }
-      return response
-    })
-  )
-})
-
-async function extractAndForward(url, rawText) {
-  // URL 格式：https://weread.qq.com/web/book/chapter/e_{chapterIdx}
-  // 查询参数可能带 bookId, chapterUid 等
-  const urlObj = new URL(url)
-  const bookId = urlObj.searchParams.get('bookId') || ''
-  const chapterUid = urlObj.searchParams.get('chapterUid') || urlObj.pathname.split('/').pop()
-
-  let text = ''
-  try {
-    const json = JSON.parse(rawText)
-    // 尝试常见字段：content / chapterContent / data.content
-    text = json.content
-      || json.chapterContent
-      || (json.data && json.data.content)
-      || ''
-    // 如果是数组（段落数组），拼接
-    if (Array.isArray(text)) text = text.join('\n\n')
-    // 还没拿到就 fallback 到 raw
-    if (!text && rawText.length > 200) text = rawText
-  } catch {
-    // 非 JSON（纯文本），直接用
-    if (rawText.length > 200) text = rawText
-  }
-
-  if (!text || text.length < 100) return
-
-  // 去掉 HTML 标签（如果有）
-  text = text.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').trim()
-
-  try {
-    await fetch(`${RECEIVER}/content`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bookId, chapterUid, text, sourceUrl: url }),
-    })
-    console.log(`[CoRead SW] content saved: bookId=${bookId} uid=${chapterUid} (${text.length} chars)`)
-  } catch {
-    // 接收端未启动时静默失败
-  }
+function bookIdFromUrl(url) {
+  if (!url?.startsWith(`${READER_ORIGIN}/web/reader/`)) return ''
+  return new URL(url).pathname.match(/^\/web\/reader\/([a-z\d_-]+)\/?$/i)?.[1] || ''
 }
 
-// ── 来自 content.js 的 DOM 提取内容（补充路线） ────────────────────────────
-self.addEventListener('message', event => {
-  if (event.data?.type !== 'COREAD_DOM_CONTENT') return
-  const { bookId, chapterUid, text } = event.data
-  if (!text || text.length < 100) return
-  fetch(`${RECEIVER}/content`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ bookId, chapterUid, text, source: 'dom' }),
-  }).catch(() => {})
-})
-
-// ── Side Panel ────────────────────────────────────────────────────────────────
-// 点击扩展图标直接打开 side panel
-chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {})
-
-// 来自 content.js FAB 点击的消息 → 程序化打开 side panel
-chrome.runtime.onMessage.addListener((msg, sender) => {
-  if (msg.action === 'openPanel' && sender.tab?.id) {
-    chrome.sidePanel.open({ tabId: sender.tab.id }).catch(() => {})
+async function request(path, body) {
+  const headers = { 'X-CoRead-Client': 'extension' }
+  const options = { headers, signal: AbortSignal.timeout(3_000), credentials: 'omit' }
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json'
+    options.method = 'POST'
+    options.body = JSON.stringify(body)
   }
+  const response = await fetch(`${RECEIVER}${path}`, options)
+  if (!response.ok) throw new Error(`Receiver returned ${response.status}`)
+  return response.json()
+}
+
+async function activeTab(windowId) {
+  const [tab] = await chrome.tabs.query({ active: true, windowId })
+  return tab
+}
+
+async function readingTab(windowId) {
+  const tab = await activeTab(windowId)
+  const bookId = bookIdFromUrl(tab?.url)
+  return bookId ? { tab, bookId } : null
+}
+
+async function handleMessage(message, sender) {
+  if (sender.url === sidebarUrl) {
+    if (message.action === 'state') {
+      const reader = await readingTab(message.windowId)
+      const bookId = reader?.bookId || ''
+      const state = await request(`/state?bookId=${encodeURIComponent(bookId)}`)
+      return { ...state, bookId }
+    }
+    if (message.action === 'settings') {
+      const result = await request('/settings', { enabled: message.enabled })
+      occasionalNotes = message.enabled
+      return result
+    }
+    if (message.action === 'chat') {
+      const reader = await readingTab(message.windowId)
+      if ((reader?.bookId || '') !== message.bookId) return null
+      const context = reader && await chrome.tabs.sendMessage(reader.tab.id, { action: 'readingContext' }).catch(() => null)
+      return request('/chat', { ...context, bookId: reader?.bookId, id: message.id, content: message.content })
+    }
+    if (message.action === 'retry') {
+      const reader = await readingTab(message.windowId)
+      if ((reader?.bookId || '') !== message.bookId) return null
+      return request('/retry', { requestId: message.requestId, bookId: message.bookId })
+    }
+    return null
+  }
+
+  const bookId = bookIdFromUrl(sender.url)
+  if (!bookId || sender.frameId !== 0 || !sender.tab?.id) return null
+  if (message.action === 'annotation') return request('/annotation', { ...message.data, bookId })
+  if (message.action === 'reading') {
+    if (occasionalNotes === undefined) occasionalNotes = (await request('/settings')).enabled
+    if (!occasionalNotes) return { ignored: true }
+    const [window, tab] = await Promise.all([
+      chrome.windows.get(sender.tab.windowId),
+      activeTab(sender.tab.windowId),
+    ])
+    const active = message.data.active && window.focused && tab?.id === sender.tab.id
+    return request('/reading', { ...message.data, bookId, active, tabId: sender.tab.id })
+  }
+  return null
+}
+
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message.action === 'openPanel' && bookIdFromUrl(sender.url) && sender.frameId === 0 && sender.tab?.id) {
+    chrome.sidePanel.open({ tabId: sender.tab.id }).catch(console.warn)
+    return
+  }
+  handleMessage(message, sender)
+    .then(data => respond({ ok: Boolean(data), data }))
+    .catch(() => respond({ ok: false }))
+  return true
 })

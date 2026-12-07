@@ -1,305 +1,205 @@
 #!/usr/bin/env node
-/**
- * CoRead 本地接收端
- * 监听来自 Chrome 扩展的标注、正文、章节事件，写入本地文件。
- * 启动：node receiver/index.js
- */
+import http from 'node:http'
+import fs from 'node:fs'
+import path from 'node:path'
+import { createHash } from 'node:crypto'
+import {
+  AGENT_TIMEOUT_MS, READING_TIMEOUT_MS, appendJsonl, baseBookId, chapterKey, inbox, inboxDir,
+  readJson, readJsonl, validBookId, writeJson,
+} from '../shared/data.js'
 
-import http from 'http'
-import fs from 'fs'
-import path from 'path'
-import { execSync } from 'child_process'
-import { fileURLToPath } from 'url'
+const PORT = Number(process.env.COREAD_PORT || 7239)
+const EXTENSION_ORIGIN = 'chrome-extension://gkndfnopaejfmdndamfeaomfekfmkhic'
+const STATUS = inbox('agent-status.json')
+const SETTINGS = inbox('settings.json')
+const READING = inbox('reading.json')
+const ANNOTATIONS = inbox('annotations.jsonl')
+const CHAT_INPUT = inbox('chat_input.jsonl')
+const CHAT_OUTPUT = inbox('chat_output.jsonl')
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const PORT = parseInt(process.env.COREAD_PORT || '7239')
-const BOOKS_DIR = path.join(__dirname, 'books')
-const INBOX_DIR = path.join(__dirname, 'inbox')
-const CHAT_OUTPUT = path.join(INBOX_DIR, 'chat_output.jsonl')
-const DEBUG_LOG = path.join(INBOX_DIR, 'debug.jsonl')
+fs.mkdirSync(inboxDir, { recursive: true })
 
-fs.mkdirSync(BOOKS_DIR, { recursive: true })
-fs.mkdirSync(INBOX_DIR, { recursive: true })
+function settings() {
+  return readJson(SETTINGS) || { enabled: false, enabledAt: 0 }
+}
 
-// ── SSE ──────────────────────────────────────────────────────────────────────
-const sseClients = new Set()
+function agentStatus() {
+  const status = readJson(STATUS)
+  if (Date.now() - (status?.updatedAt || 0) > AGENT_TIMEOUT_MS) return 'offline'
+  return status.busy ? 'working' : 'ready'
+}
 
-// 内存缓冲：新客户端连上时回放最近 2 分钟的事件
-const recentEvents = []
-const REPLAY_WINDOW_MS = 120_000
+function conversation(bookId) {
+  const messages = [
+    ...readJsonl(ANNOTATIONS).map((entry, index) => ({
+      key: `annotation-${index}`, role: 'annotation', content: `《${entry.bookTitle}》${entry.chapter || ''}`,
+      selectedText: entry.selectedText, userNote: entry.userNote, timestamp: entry.receivedAt || entry.timestamp * 1000,
+      bookId: baseBookId(entry.bookId), requestId: `annotation:${entry.id || `legacy-${index}`}`, retryOf: entry.retryOf,
+    })),
+    ...readJsonl(CHAT_INPUT).map((entry, index) => ({
+      key: `user-${index}`, role: 'user', content: entry.content, timestamp: entry.timestamp,
+      bookId: baseBookId(entry.bookId), requestId: `chat:${entry.id || `legacy-${index}`}`, retryOf: entry.retryOf,
+    })),
+    ...readJsonl(CHAT_OUTPUT).map((entry, index) => ({ ...entry, bookId: baseBookId(entry.bookId), key: `reply-${index}` })),
+  ]
+  return messages.filter(message => message.bookId === bookId)
+    .sort((left, right) => left.timestamp - right.timestamp).slice(-100)
+}
 
-function pushSSE(type, data) {
-  const event = { type, ...data, _ts: Date.now() }
-  recentEvents.push(event)
-  if (recentEvents.length > 50) recentEvents.shift()
-  if (sseClients.size === 0) return
-  const payload = `data: ${JSON.stringify({ type, ...data })}\n\n`
-  for (const client of sseClients) {
-    try { client.write(payload) } catch { sseClients.delete(client) }
+function json(res, status, value) {
+  res.writeHead(status, { 'Content-Type': 'application/json' })
+  res.end(JSON.stringify(value))
+}
+
+async function readBody(req) {
+  if (req.headers['content-type'] !== 'application/json') throw new Error('Expected JSON')
+  let size = 0
+  const chunks = []
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > 48_000) throw new Error('Request is too large')
+    chunks.push(chunk)
+  }
+  return JSON.parse(Buffer.concat(chunks))
+}
+
+function cleanText(value, limit) {
+  return typeof value === 'string' ? value.trim().slice(0, limit) : ''
+}
+
+function bookContext(data) {
+  if (!validBookId(data.bookId)) return null
+  const bookId = baseBookId(data.bookId) || data.bookId
+  return {
+    bookId,
+    bookTitle: cleanText(data.bookTitle, 200),
+    chapter: cleanText(data.chapter, 160),
+    chapterUid: cleanText(data.chapterUid, 150),
   }
 }
 
-// 初始化 chat_output 游标（跳过已有内容，只推送新消息）
-let chatOutputLastLine = (() => {
-  try { return fs.readFileSync(CHAT_OUTPUT, 'utf8').trim().split('\n').filter(Boolean).length } catch { return 0 }
-})()
-
-// 每秒轮询 chat_output.jsonl，有新行就推送给所有 SSE 客户端
-setInterval(() => {
-  if (sseClients.size === 0) return
-  try {
-    const lines = fs.readFileSync(CHAT_OUTPUT, 'utf8').trim().split('\n').filter(Boolean)
-    if (lines.length <= chatOutputLastLine) return
-    for (const line of lines.slice(chatOutputLastLine)) {
-      try { pushSSE('message', JSON.parse(line)) } catch {}
-    }
-    chatOutputLastLine = lines.length
-  } catch {}
-}, 1000)
-
-function bookDir(bookId) {
-  const d = path.join(BOOKS_DIR, bookId)
-  fs.mkdirSync(path.join(d, 'chapters'), { recursive: true })
-  return d
-}
-
-function baseBookId(bookId) {
-  return String(bookId || '').replace(/k[0-9a-f]{16,}$/i, '')
-}
-
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let body = ''
-    req.on('data', chunk => body += chunk)
-    req.on('end', () => {
-      try { resolve(JSON.parse(body)) }
-      catch (e) { reject(e) }
-    })
-    req.on('error', reject)
+function recordReading(data, now) {
+  if (!settings().enabled) return
+  const previous = readJson(READING)
+  if (typeof data.active !== 'boolean') return
+  if (!data.active) {
+    if (previous?.tabId === data.tabId) writeJson(READING, { ...previous, active: false, updatedAt: now })
+    return
+  }
+  const context = bookContext(data)
+  const location = cleanText(data.location, 150)
+  if (!context || !chapterKey(context) || !location || !Number.isInteger(data.tabId)) return
+  const samePage = previous?.active && previous.tabId === data.tabId && previous.bookId === context.bookId &&
+    chapterKey(previous) === chapterKey(context) && previous.location === location && now - previous.updatedAt <= READING_TIMEOUT_MS
+  writeJson(READING, {
+    ...context, location, tabId: data.tabId, active: true, updatedAt: now,
+    since: samePage ? previous.since : now,
   })
 }
 
-function readIfExists(p) {
-  try { return fs.readFileSync(p, 'utf8') } catch { return '' }
+function recordMessage(file, data, message) {
+  // A retry after a lost HTTP response must not enqueue a second model reply.
+  const id = cleanText(data.id, 100)
+  if (!id) return false
+  if (!readJsonl(file).some(entry => entry.id === id)) appendJsonl(file, { ...message, id })
+  return true
 }
 
-function normalizeText(text) {
-  return String(text || '').replace(/\s+/g, '')
-}
-
-function looksWereadEncoded(text) {
-  return /^[0-9A-Fa-f]{32}[A-Za-z0-9+/=]{100,}$/.test(String(text || '').trim())
-}
-
-function cjkCount(text) {
-  return (String(text || '').match(/[\u4e00-\u9fff]/g) || []).length
-}
-
-function safeWriteContent(bookId, chapterUid, text, selectedText) {
-  const chapterFile = path.join(bookDir(bookId), 'chapters', `${chapterUid}.txt`)
-  const existing = readIfExists(chapterFile)
-  if (existing && existing.length > text.length) {
-    if (looksWereadEncoded(existing) && cjkCount(text) > 50) {
-      fs.writeFileSync(chapterFile, text)
-      return 'replacedEncoded'
-    }
-    const existingHasSelection = selectedText && normalizeText(existing).includes(normalizeText(selectedText))
-    const textHasSelection = selectedText && normalizeText(text).includes(normalizeText(selectedText))
-    if (selectedText && (existingHasSelection || !textHasSelection)) {
-      return 'keptExisting'
-    }
-    if (!selectedText) {
-      return 'keptExisting'
-    }
-  }
-  fs.writeFileSync(chapterFile, text)
-  return 'written'
-}
-
-function writeBookMeta(bookId, data) {
-  if (!bookId) return
-  const file = path.join(bookDir(bookId), 'meta.json')
-  const prev = (() => {
-    try { return JSON.parse(fs.readFileSync(file, 'utf8')) } catch { return {} }
-  })()
-  const next = {
-    ...prev,
-    bookId,
-    baseBookId: data.baseBookId || baseBookId(bookId),
-    bookTitle: data.bookTitle || prev.bookTitle || '',
-    wereadBookId: data.wereadBookId || prev.wereadBookId || '',
-    updatedAt: Date.now(),
-  }
-  fs.writeFileSync(file, JSON.stringify(next))
-}
-
-function triggerInject(message) {
-  const pendingFile = path.join(INBOX_DIR, 'pending.txt')
-  fs.appendFileSync(pendingFile, message + '\n')
-  const injectScript = path.join(__dirname, '..', 'agent', 'scripts', 'inject.sh')
-  if (fs.existsSync(injectScript)) {
-    try { execSync(`bash "${injectScript}"`, { timeout: 5000 }) }
-    catch (e) { /* inject 失败不影响接收端运行 */ }
-  }
+function retryMessage(data, now) {
+  const failed = readJsonl(CHAT_OUTPUT).findLast(entry => entry.kind === 'error' && entry.requestId === data.requestId)
+  if (!failed || baseBookId(failed.bookId) !== baseBookId(data.bookId)) return false
+  const separator = failed.requestId.indexOf(':')
+  const kind = failed.requestId.slice(0, separator)
+  const file = kind === 'annotation' ? ANNOTATIONS : CHAT_INPUT
+  const oldId = failed.requestId.slice(separator + 1)
+  const original = readJsonl(file).find((entry, index) => (entry.id || `legacy-${index}`) === oldId)
+  if (!original) return false
+  const id = `retry-${createHash('sha256').update(failed.requestId).digest('hex')}`
+  // Repeated clicks on the same failure refer to the same queued retry.
+  return recordMessage(file, { id }, {
+    ...original, retryOf: failed.requestId,
+    ...(kind === 'annotation' ? { receivedAt: now } : { timestamp: now }),
+  })
 }
 
 const server = http.createServer(async (req, res) => {
-  const origin = req.headers.origin || ''
-  res.setHeader('Access-Control-Allow-Origin', origin || '*')
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
-
-  // OPTIONS 预检直接放行
-  if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return }
-
-  // 历史记录（GET /history）
-  if (req.method === 'GET' && req.url === '/history') {
-    const items = []
-    const readJsonl = (file) => {
-      try {
-        return fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
-      } catch { return [] }
-    }
-    for (const d of readJsonl(path.join(INBOX_DIR, 'annotations.jsonl'))) {
-      items.push({ role: 'annotation', content: `《${d.bookTitle}》${d.chapter || ''}`,
-        selectedText: d.selectedText, userNote: d.userNote || '',
-        _ts: d.receivedAt || d.timestamp * 1000 })
-    }
-    for (const d of readJsonl(path.join(INBOX_DIR, 'chat_input.jsonl'))) {
-      items.push({ role: 'user', content: d.content, _ts: d.timestamp })
-    }
-    for (const d of readJsonl(CHAT_OUTPUT)) {
-      items.push({ role: 'assistant', content: d.content, _ts: d.timestamp || 0 })
-    }
-    items.sort((a, b) => a._ts - b._ts)
-    res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify(items.slice(-100)))
-    return
-  }
-
-  // SSE 订阅（GET /events）
-  if (req.method === 'GET' && req.url === '/events') {
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive',
+  // Only the bundled extension can send browser requests. The custom header is
+  // mandatory even on GET so another website cannot make a simple local request.
+  const origin = req.headers.origin
+  if (req.headers.host !== `127.0.0.1:${server.address().port}`) return json(res, 403, { error: 'Forbidden' })
+  if (origin && origin !== EXTENSION_ORIGIN) return json(res, 403, { error: 'Forbidden' })
+  if (origin) res.setHeader('Access-Control-Allow-Origin', EXTENSION_ORIGIN)
+  res.setHeader('Cache-Control', 'no-store')
+  if (req.method === 'OPTIONS' && origin === EXTENSION_ORIGIN) {
+    res.writeHead(204, {
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, X-CoRead-Client',
     })
-    res.write(`data: ${JSON.stringify({ type: 'connected' })}\n\n`)
-    // 回放最近 2 分钟的事件，避免 sidebar 打开时错过已发送的标注
-    const cutoff = Date.now() - REPLAY_WINDOW_MS
-    for (const evt of recentEvents) {
-      if (evt._ts >= cutoff) {
-        const { _ts, ...rest } = evt
-        res.write(`data: ${JSON.stringify(rest)}\n\n`)
-      }
-    }
-    sseClients.add(res)
-    req.on('close', () => sseClients.delete(res))
-    return
+    return res.end()
   }
-
-  // POST 只允许 weread.qq.com 和 扩展 sidebar（chrome-extension://）
-  if (req.method === 'POST' && origin
-    && !origin.includes('weread.qq.com')
-    && !origin.startsWith('chrome-extension://')) {
-    res.writeHead(403); res.end('Forbidden'); return
+  if (req.headers['x-coread-client'] !== 'extension') return json(res, 403, { error: 'Forbidden' })
+  if (req.method === 'GET' && req.url.startsWith('/state?')) {
+    const bookId = baseBookId(new URL(req.url, 'http://localhost').searchParams.get('bookId'))
+    return json(res, 200, { agent: agentStatus(), enabled: settings().enabled, messages: conversation(bookId) })
   }
-  if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
+  if (req.method === 'GET' && req.url === '/settings') return json(res, 200, { enabled: settings().enabled })
+  if (req.method !== 'POST') return json(res, 404, { error: 'Not found' })
 
   let data
   try { data = await readBody(req) }
-  catch { res.writeHead(400); res.end('Bad JSON'); return }
-
-  const url = req.url
+  catch { return json(res, 400, { error: 'Invalid request' }) }
+  if (!data || typeof data !== 'object') return json(res, 400, { error: 'Invalid request' })
 
   try {
-    if (url === '/annotation') {
-      // 标注写入 inbox
-      const line = JSON.stringify({ ...data, receivedAt: Date.now() })
-      fs.appendFileSync(path.join(INBOX_DIR, 'annotations.jsonl'), line + '\n')
-      writeBookMeta(data.bookId, data)
-      const annotationBaseId = baseBookId(data.bookId)
-      if (annotationBaseId && annotationBaseId !== data.bookId) writeBookMeta(annotationBaseId, data)
-      console.log(`[annotation] ${data.bookTitle} · ${data.chapter} · "${data.selectedText?.slice(0, 20)}..."`)
-      triggerInject(`【新划线】《${data.bookTitle}》${data.chapter}`)
-      // 推送标注事件到侧栏（含用户批注）
-      pushSSE('message', {
-        role: 'annotation',
-        content: `《${data.bookTitle}》${data.chapter || ''}`,
-        selectedText: data.selectedText,
-        userNote: data.userNote || '',
-      })
-
-    } else if (url === '/chat') {
-      // 来自侧栏的用户消息
-      const { content } = data
-      if (!content) { res.writeHead(400); res.end(); return }
-      fs.appendFileSync(path.join(INBOX_DIR, 'chat_input.jsonl'),
-        JSON.stringify({ role: 'user', content, timestamp: Date.now() }) + '\n')
-      console.log(`[chat] ${content.slice(0, 50)}`)
-
-    } else if (url === '/content') {
-      // 章节正文缓存
-      const { bookId, chapterUid, text, selectedText } = data
-      if (!bookId || !chapterUid || !text) {
-        console.warn(`[content] 400 missing fields: bookId=${bookId} chapterUid=${chapterUid} textLen=${text?.length}`)
-        res.writeHead(400); res.end(); return
-      }
-      const ids = [bookId]
-      const normalized = data.baseBookId || baseBookId(bookId)
-      if (normalized && normalized !== bookId) ids.push(normalized)
-
-      const results = {}
-      for (const id of [...new Set(ids)]) {
-        results[id] = safeWriteContent(id, chapterUid, text, selectedText)
-        writeBookMeta(id, data)
-      }
-      console.log(`[content] bookId=${bookId} chapterUid=${chapterUid} (${text.length} chars) ${JSON.stringify(results)}`)
-
-    } else if (url === '/debug') {
-      const line = JSON.stringify({ ...data, receivedAt: Date.now() })
-      fs.appendFileSync(DEBUG_LOG, line + '\n')
-      console.log(`[debug] ${data.source || 'unknown'} ${data.stage || ''} ${data.bookTitle || data.bookId || ''}`)
-
-    } else if (url === '/chapter-complete') {
-      // 章节结束事件
-      const { bookId, chapterUid, chapterTitle, bookTitle } = data
-      console.log(`[chapter-complete] 《${bookTitle}》${chapterTitle}`)
-      // 更新进度
-      const progressFile = path.join(bookDir(bookId), 'progress.json')
-      const prev = fs.existsSync(progressFile) ? JSON.parse(fs.readFileSync(progressFile)) : {}
-      fs.writeFileSync(progressFile, JSON.stringify({ ...prev, lastChapterUid: chapterUid, updatedAt: Date.now() }))
-      const msg = `【章节完成】《${bookTitle}》${chapterTitle} 已读完，请生成本章摘要并问我这章的 learning。`
-      triggerInject(msg)
-
-    } else if (url === '/progress') {
-      // 进度同步（来自 weread API 兜底轮询，后期用）
-      const { bookId } = data
-      if (bookId) {
-        const payload = JSON.stringify({ ...data, updatedAt: Date.now() })
-        fs.writeFileSync(path.join(bookDir(bookId), 'progress.json'), payload)
-        writeBookMeta(bookId, data)
-        const baseId = baseBookId(bookId)
-        if (baseId && baseId !== bookId) {
-          fs.writeFileSync(path.join(bookDir(baseId), 'progress.json'), payload)
-          writeBookMeta(baseId, data)
+    const now = Date.now()
+    switch (req.url) {
+      case '/annotation': {
+        const context = bookContext(data)
+        const selectedText = cleanText(data.selectedText, 4_000)
+        const userNote = cleanText(data.userNote, 4_000)
+        if (!context || !selectedText || !recordMessage(ANNOTATIONS, data, { ...context, selectedText, userNote, receivedAt: now })) {
+          return json(res, 400, { error: 'Invalid annotation' })
         }
+        break
       }
-
-    } else {
-      res.writeHead(404); res.end(); return
+      case '/chat': {
+        const content = cleanText(data.content, 4_000)
+        const context = bookContext(data) || {}
+        if (!content || !recordMessage(CHAT_INPUT, data, { ...context, role: 'user', content, timestamp: now })) {
+          return json(res, 400, { error: 'Invalid message' })
+        }
+        break
+      }
+      case '/retry':
+        if (typeof data.requestId !== 'string' || !retryMessage(data, now)) {
+          return json(res, 400, { error: 'Invalid retry' })
+        }
+        break
+      case '/reading':
+        recordReading(data, now)
+        break
+      case '/settings': {
+        if (typeof data.enabled !== 'boolean') return json(res, 400, { error: 'Invalid setting' })
+        const previous = settings()
+        if (previous.enabled !== data.enabled) {
+          // Reset the reading snapshot before enabling, so an old tab or passage
+          // cannot spring back to life when the user opts in again.
+          writeJson(READING, { active: false })
+          writeJson(SETTINGS, { enabled: data.enabled, enabledAt: now })
+        }
+        break
+      }
+      default:
+        return json(res, 404, { error: 'Not found' })
     }
-
-    res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ ok: true }))
-  } catch (e) {
-    console.error('[error]', e)
-    res.writeHead(500)
-    res.end(e.message)
+    return json(res, 200, { ok: true })
+  } catch (error) {
+    console.error('[CoRead]', error.message)
+    return json(res, 500, { error: 'Could not save request' })
   }
 })
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`CoRead receiver listening on http://localhost:${PORT}`)
-  console.log(`Inbox: ${INBOX_DIR}`)
-  console.log(`Books: ${BOOKS_DIR}`)
+  console.log(`CoRead receiver listening on http://127.0.0.1:${server.address().port}`)
+  console.log(`Inbox: ${path.relative(process.cwd(), inboxDir) || '.'}`)
 })

@@ -1,16 +1,16 @@
 {
   "manifest_version": 3,
   "name": "CoRead - AI共读",
-  "version": "0.1.0",
-  "description": "微信读书私密标注 + 正文足迹捕获，配合 CoRead 共读 agent 使用",
-  "permissions": ["storage", "scripting", "sidePanel"],
+  "version": "0.2.0",
+  "description": "在微信读书网页版和 AI 共读，只分享你选中的段落。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzQzpI9vIjtPOL0DrMaYvri2ECEdaeLVwH2tjgairVm/oSgETh/4KcXBRHBMRmdbpqAWfkdQ+Ja39kQ0wVVRU1CqRqNnLhxeFMxmLIlxYAFSjE/9u2KipIdxBzSvWjPzCEO/NUqWeKqOu80vtGZpUWEzGWrhRh5vxl/uIdbrdSSNiQDfq/T9fdGG44uWtUZ2V8Bzj7JrnxzO5UflvhNN7tMdP0YToxmro5WEou3/stKIM97zYR9YzhcfCx2A60hUwILwjpD/pV8QmmsC1/mKuIEN5sH76kSORWX+jlXGojr+2IHTrOYEZomjvhvoFLW3RJFAH6+ExB18L4oDcw9AjEwIDAQAB",
+  "permissions": ["sidePanel"],
   "side_panel": {
     "default_path": "sidebar.html"
   },
   "host_permissions": [
     "https://weread.qq.com/*",
-    "https://*.weread.qq.com/*",
-    "http://localhost:7239/*"
+    "http://127.0.0.1:7239/*"
   ],
   "background": {
     "service_worker": "service_worker.js",
@@ -21,18 +21,15 @@
       "matches": ["https://weread.qq.com/*"],
       "js": ["page_hook.js"],
       "run_at": "document_start",
-      "world": "MAIN",
-      "all_frames": true
+      "world": "MAIN"
     },
     {
       "matches": ["https://weread.qq.com/*"],
       "js": ["content.js"],
-      "run_at": "document_end",
-      "all_frames": true
+      "run_at": "document_end"
     }
   ],
   "action": {
-    "default_popup": "popup.html",
     "default_title": "CoRead"
   }
 }

@@ -1,183 +1,41 @@
-# CoRead — AI 共读伙伴
+# CoRead — 微信读书共读搭子
 
-> *We read to know we are not alone.*
+在桌面 Chrome 里，一边用微信读书看书，一边在原生侧栏聊天。选一段想聊的话，点「共读」，可以附上自己的第一反应。搭子会从选段里挑一个细节，给出自己的读法。你也可以直接在侧栏接着聊。
 
----
+## 开始共读
 
-## 它是什么
-
-大多数 AI 阅读工具的逻辑是：你问，它答，调用全库知识。
-
-CoRead 不是这样。
-
-它和你一起读——**只知道你读过的内容**，不知道后文，不会剧透，不会用它的训练知识抢答你还没读到的部分。你读到哪一页，它的认知边界就在哪一页。
-
-你在微信读书网页版划一段话，写下你的第一反应（或什么都不写），几秒后它在侧栏接话：给出它自己的观点，不是复述，可以不同意你，会交锋。几轮之后它主动收口，沉淀出一句 takeaway。没聊透的话题它记下来，等时机合适再提。
-
-读的书越多，它越懂你。它有两个长期记忆文件：一个记你——你的阅读品味、关注主题、思维习惯；一个记它自己——在讨论中形成的立场、你们之间的共识与分歧、它学会的与你相处的方式。每次共读结束后这两个文件都会更新，不追加，合并重写，永远是当下最准确的快照。
-
-**这是一个对等的讨论伙伴，不是问答工具。**
-
----
-
-## 核心设计决策
-
-**进度门控（Progress Gating）是产品特性，不是技术妥协。**
-
-即使模型训练知识里有后文的答案，agent 也不会用。它只引用 `receiver/books/{bookId}/chapters/` 里实际存在的章节缓存——那些是你真正读过、由浏览器扩展静默缓存下来的内容。它可以说"这个问题书的后面会回应，读到再聊"，但不会越界。
-
-**你的标注是私密的。**
-
-划线和批注只进入本地系统，不写入微信读书的公开想法/划线。章节正文缓存在本地，不上传任何服务器。
-
----
-
-## 功能
-
-- **划线即开聊**：选中文字 → 写下你的想法（可选）→ 发送 → 几秒内 AI 接话，有观点，会交锋
-- **进度门控**：AI 只知道你读过的内容，不剧透后文，是读到同一页的伙伴
-- **跨书记忆**：讨论时自动检索你读过的其他书，有相关就自然带出来
-- **长期记忆生长**：阅读画像（profile）和 agent 自画像（soul）随每次共读更新，越来越懂你
-- **话题追踪**：没聊透的内容进入 open_topics，设定重提条件，不会丢
-- **侧栏 UI**：Chrome Side Panel 原生展示，不遮挡正文
-- **完全本地**：所有数据存在你的机器上
-
----
-
-## 架构
-
-```
-微信读书网页版
-  │  划线 / 章节切换
-  ▼
-Chrome Extension (extension/)
-  │  POST /annotation  POST /content  POST /chapter-complete
-  ▼
-本地接收端 receiver/index.js  :7239
-  │  写 inbox/annotations.jsonl
-  │  写 books/{bookId}/chapters/{chapterUid}.txt
-  │  SSE 推送 → Chrome Side Panel
-  ▼
-Agent  agent/index.js
-  │  轮询 annotations.jsonl（游标跳过已处理）
-  │  recall.js 跨书检索
-  │  调用 LLM API（OpenAI 兼容）
-  │  写 chat_output.jsonl → SSE → 侧栏显示
-  └─ 会话结束：合并重写 profile.md / soul.md
-```
-
-三个组件，没有云端服务，没有数据库。
-
----
-
-## 快速开始
-
-**前置要求**：Node.js 18+，Chrome，任意 OpenAI 兼容的 LLM API Key（支持 GPT-4o、DeepSeek、Kimi、Ollama 本地等），微信读书网页版账号
-
-### 1. 克隆项目
+需要 **Node.js 22.9+**、**桌面 Chrome 127+** 和一个支持 OpenAI Chat Completions 的模型接口。扩展不适用于 Android 上的 Chrome 或微信读书 App。
 
 ```bash
-git clone https://github.com/lexielin99-code/CoRead-weread.git
-cd coread
+git clone https://github.com/rainmanpumpkin/CoRead-weread.git
+cd CoRead-weread
+node receiver/index.js
 ```
 
-### 2. 启动本地接收端
-
-```bash
-cd receiver
-npm install
-node index.js
-# 监听 http://localhost:7239
-```
-
-### 3. 配置并启动 Agent
+另开一个终端，从项目目录启动共读助手：
 
 ```bash
 cd agent
-npm install
-cp .env.example .env
-# 编辑 .env，填入 API 信息
+cp .env.example .env   # 已有 .env 时跳过
+# 编辑 .env：设置 COREAD_API_KEY、COREAD_API_BASE 和 COREAD_MODEL
 npm start
 ```
 
-`.env` 配置示例：
+例如，`COREAD_API_BASE=https://api.openai.com/v1` 搭配 `COREAD_MODEL=gpt-4o`。使用本地 Ollama 时，接口可以填 `http://127.0.0.1:11434/v1`，密钥填 `ollama`，模型填本机已安装的名称。
 
-```env
-# DeepSeek
-COREAD_API_KEY=sk-xxx
-COREAD_API_BASE=https://api.deepseek.com/v1
-COREAD_MODEL=deepseek-chat
+1. 打开 `chrome://extensions/`，开启「开发者模式」并「加载已解压的扩展程序」，选择本项目的 `extension/` 目录。如果在升级旧版，重新加载扩展后也要刷新阅读页。
+2. 打开 [微信读书网页版](https://weread.qq.com/) 并进入一本书。从 Chrome 工具栏打开 **CoRead** 侧栏。
+3. 在正文里选段，选择「共读」并发送；也可以在侧栏发消息。发送失败时草稿会留在输入框；发送成功但模型未回复时，可用消息旁的「重试」。
 
-# 本地 Ollama（无需 key）
-COREAD_API_KEY=ollama
-COREAD_API_BASE=http://localhost:11434/v1
-COREAD_MODEL=qwen2.5:14b
-```
+## 偶尔留言
 
-### 4. 加载 Chrome 扩展
+默认关闭。在侧栏开启「偶尔留言」后，先分享一个选段并收到回复。仍在同一本书的同一章节、阅读位置和对话均安静至少 **1 分钟** 时，搭子才可能就最近 30 分钟分享的选段留一句新看法。它可以跳过没有新意的留言。两条留言至少间隔 **15 分钟**，每天最多 **2 条**，只出现在侧栏。翻页或输入新消息会推迟留言；切换标签或关闭开关会取消待发留言。
 
-1. 打开 `chrome://extensions/`
-2. 开启右上角「开发者模式」
-3. 点击「加载已解压的扩展程序」，选择 `extension/` 目录
-4. 打开 [weread.qq.com](https://weread.qq.com) 进入任意书籍阅读页
+## 阅读边界与数据
 
-### 5. 开始共读
+- 当前书的讨论使用你明确分享的选段，以及同书同章节的近期对话。浏览器里的章节与位置只用于确定对话归属和判断是否适合留言。模型提示要求避免剧透；模型仍可能出错。
+- 选段和对话保存在本机 `receiver/inbox/`，讨论摘记保存在 `receiver/books/`。升级不会删除旧记录；旧版未绑定书籍的聊天可以在离开阅读页后从侧栏查看。CoRead 不会在微信读书发布划线或想法，也不再抓取章节正文或读取旧章节缓存。
+- 所配置的模型服务会收到请求所需的选段、对话和相关摘记。主动留言只使用所分享的选段、附言及该选段的直接回复。如果希望模型处理也留在本机，使用本地模型接口。
+- 本地接收端监听 `127.0.0.1:7239`，历史和写入接口限制浏览器跨来源访问。`agent/.env`、阅读记录和个人画像由 `.gitignore` 排除。
 
-在正文里选中一段文字，弹出标注窗口，写下你的想法（或留空直接发送）。Agent 和右侧 Side Panel 同时给出回应。
-
----
-
-## 目录结构
-
-```
-coread/
-├── extension/          # Chrome MV3 扩展
-│   ├── manifest.json
-│   ├── content.js      # 标注弹窗、章节切换检测
-│   ├── service_worker.js   # 章节正文网络拦截
-│   ├── sidebar.html/js     # Chrome Side Panel 聊天 UI
-│   └── page_hook.js    # MAIN world 注入，拦截 clipboard
-│
-├── receiver/           # 本地 HTTP 接收端（localhost:7239）
-│   ├── index.js
-│   ├── inbox/          # annotations.jsonl / chat_*.jsonl
-│   └── books/
-│       └── {bookId}/
-│           ├── chapters/       # 章节正文缓存 .txt
-│           ├── summaries.md    # 滚动章节摘要
-│           └── discussions.jsonl   # 讨论 takeaway
-│
-└── agent/              # AI Agent
-    ├── index.js        # 主进程：轮询 → LLM → 输出
-    ├── AGENT.md        # Agent 行为规则（系统提示词）
-    ├── profile.md      # 你的阅读画像（自动维护，gitignored）
-    ├── soul.md         # Agent 的立场与记忆（自动维护，gitignored）
-    ├── open_topics.md  # 未聊透的话题
-    └── scripts/
-        ├── recall.js       # 跨书记忆检索
-        ├── coldstart.js    # 冷启动：从微信读书 API 拉取历史
-        └── inject.sh       # tmux 消息注入
-```
-
----
-
-## Token 控制
-
-读的书越多，上下文不会线性膨胀：
-
-- **Inbox 游标**：已处理的标注通过游标跳过，不重复读取
-- **按需加载**：每次讨论只加载当前书的章节窗口（±300字）和摘要，其他书不进上下文
-- **跨书检索**：其他书的记忆通过 `recall.js` 关键词检索，只把命中的 2-3 句 takeaway 带入
-- **记忆合并**：`profile.md` / `soul.md` 每次会话结束合并重写而非追加，长度保持稳定
-
----
-
-## 隐私
-
-所有数据（章节正文、标注、对话记录）存储在本地 `receiver/` 目录。LLM API 调用只发送当前讨论片段，不发送完整书库。标注不写入微信读书公开系统。
-
----
-
-## License
-
-MIT
+MIT · 基于 [CoRead-weread](https://github.com/lexielin99-code/CoRead-weread)

@@ -7,10 +7,10 @@
 
 import fs from 'fs'
 import path from 'path'
-import { fileURLToPath } from 'url'
+import { baseBookId, booksDir } from '../../shared/data.js'
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const BOOKS_DIR = path.join(__dirname, '../../receiver/books')
+const excludedBook = baseBookId(process.env.COREAD_EXCLUDE_BOOK_ID)
+const excludedTitle = process.env.COREAD_EXCLUDE_BOOK_TITLE?.replace(/\s+/g, '')
 const query = process.argv.slice(2).join(' ').trim()
 
 if (!query) {
@@ -20,21 +20,23 @@ if (!query) {
 
 const keywords = query.toLowerCase().split(/[\s，。？！、""''《》]+/).filter(w => w.length >= 2)
 
-if (!fs.existsSync(BOOKS_DIR)) {
+if (!fs.existsSync(booksDir)) {
   console.log('无阅读记录')
   process.exit(0)
 }
 
 const results = []
 
-for (const bookId of fs.readdirSync(BOOKS_DIR)) {
-  const file = path.join(BOOKS_DIR, bookId, 'discussions.jsonl')
+for (const bookId of fs.readdirSync(booksDir)) {
+  if (excludedBook && baseBookId(bookId) === excludedBook) continue
+  const file = path.join(booksDir, bookId, 'discussions.jsonl')
   if (!fs.existsSync(file)) continue
 
   const lines = fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean)
   for (const line of lines) {
     try {
       const d = JSON.parse(line)
+      if (excludedTitle && d.bookTitle?.replace(/\s+/g, '') === excludedTitle) continue
       const text = (d.takeaway || '').toLowerCase()
       if (!text) continue
       const score = keywords.filter(k => text.includes(k)).length
