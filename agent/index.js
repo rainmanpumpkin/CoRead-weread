@@ -4,7 +4,7 @@ import path from 'node:path'
 import readline from 'node:readline'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { appendJsonl, baseBookId, booksDir, chapterKey, inbox, readJson, readJsonl, validBookId, writeJson } from '../shared/data.js'
+import { appendJsonl, baseBookId, booksDir, chapterKey, inbox, readJson, readJsonl, READING_TIMEOUT_MS, validBookId, writeJson } from '../shared/data.js'
 import { sweepStaleFiles } from '../shared/sweep.js'
 import { cleanNote, eligiblePassage, notePrompt } from './occasional-notes.js'
 import {
@@ -17,6 +17,7 @@ import { recall } from './scripts/recall.js'
 import { createModelClient } from './model-client.js'
 import { errorSummary, replyLog } from './logging.js'
 import { referenceNotes } from './memory-notes.js'
+import { earlierShare, threadKey, threadTarget } from './threads.js'
 
 // Runtime data is private; keep new files and directories owner-only.
 process.umask(0o077)
@@ -75,10 +76,6 @@ async function respondAsCharacter(profile, messages, options = {}) {
 
 async function callModel(messages, { instruction = systemInstruction(), maxTokens = 900, temperature, json = false, signal = AbortSignal.timeout(45_000) } = {}) {
   return client.chat({ messages, instruction, maxTokens, temperature, json, signal })
-}
-
-function threadKey(context = {}) {
-  return JSON.stringify([characterId(context), baseBookId(context.bookId), chapterKey(context)])
 }
 
 function nextRequest() {
@@ -155,9 +152,9 @@ async function answer(entry, kind, id) {
     characterId: profile.id, characterName: profile.name }
   let prompt = isAnnotation ? annotationPrompt(entry) : entry.content
   const history = threadMessages(entry)
-  const key = threadKey(entry)
+  const target = threadTarget(entry)
   const lastShare = isAnnotation ? entry : !history.length || profile.id === DEFAULT_CHARACTER.id
-    ? readJsonl(annotationsFile).findLast(row => (row.receivedAt || row.timestamp * 1000) <= entry.timestamp && threadKey(row) === key)
+    ? readJsonl(annotationsFile).findLast(row => earlierShare(row, entry, target))
     : undefined
   if (isAnnotation && profile.id === DEFAULT_CHARACTER.id) {
     try {
@@ -203,13 +200,16 @@ async function saveMemory() {
 function candidate({ ignoreAttempt = false } = {}) {
   const reading = readJson(readingFile)
   const settings = readJson(settingsFile)
+  const now = Date.now()
+  // Same cheap rejection as eligiblePassage, but before reading any log.
+  if (!settings?.enabled || !reading?.active || now - reading.updatedAt > READING_TIMEOUT_MS) return null
   const roster = characters()
   const profile = activeCharacter(roster)
   const replies = readJsonl(repliesFile)
   const passage = eligiblePassage({
     settings, reading, replies, annotations: readJsonl(annotationsFile), inputs: readJsonl(chatFile),
     activeId: profile.id, switchedAt: roster.switchedAt,
-    attempt: ignoreAttempt ? null : readJson(attemptFile), now: Date.now(),
+    attempt: ignoreAttempt ? null : readJson(attemptFile), now,
   })
   if (!passage) return null
   const earlierReply = replies.findLast(row => row.requestId === `annotation:${passage.id}` && row.kind !== 'error')

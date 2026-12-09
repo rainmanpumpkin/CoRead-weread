@@ -18,17 +18,46 @@ export function writeJson(file, value) {
 
 const jsonlCache = new Map()
 const emptyLog = Object.freeze([])
+const newline = 0x0a
+
+function parseLines(text) {
+  const rows = []
+  for (const line of text.split('\n')) {
+    if (line) try { rows.push(JSON.parse(line)) } catch {}
+  }
+  return rows
+}
+
+// Read [start, end) without decoding the bytes before `start`, so an append
+// costs the added bytes instead of the whole log. The caller guarantees `start`
+// is a newline boundary.
+function readTail(file, start, end) {
+  const fd = fs.openSync(file, 'r')
+  const buffer = Buffer.allocUnsafe(end - start)
+  let bytesRead
+  try { bytesRead = fs.readSync(fd, buffer, 0, buffer.length, start) } finally { fs.closeSync(fd) }
+  const tail = buffer.subarray(0, bytesRead)
+  return { rows: parseLines(tail.toString('utf8')), size: start + bytesRead, complete: tail.length === 0 || tail[tail.length - 1] === newline }
+}
 
 export function readJsonl(file) {
   try {
     const { size, mtimeMs, ctimeMs, ino } = fs.statSync(file)
     const cached = jsonlCache.get(file)
     if (cached?.size === size && cached.mtimeMs === mtimeMs && cached.ctimeMs === ctimeMs && cached.ino === ino) return cached.rows
-    const rows = []
-    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-      if (line) try { rows.push(JSON.parse(line)) } catch {}
+    if (cached?.ino === ino && cached.complete && size > cached.size) {
+      // Only a file that previously ended on a newline has a valid byte offset.
+      const tail = readTail(file, cached.size, size)
+      if (tail.size > cached.size) {
+        const rows = [...cached.rows, ...tail.rows]
+        jsonlCache.set(file, { size: tail.size, mtimeMs, ctimeMs, ino, rows, complete: tail.complete })
+        return rows
+      }
     }
-    jsonlCache.set(file, { size, mtimeMs, ctimeMs, ino, rows })
+    const data = fs.readFileSync(file)
+    const rows = parseLines(data.toString('utf8'))
+    const complete = data.length === 0 || data[data.length - 1] === newline
+    jsonlCache.set(file, { size, mtimeMs, ctimeMs, ino, rows, complete })
     return rows
   } catch {
     jsonlCache.delete(file)
