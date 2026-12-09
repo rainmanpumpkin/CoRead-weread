@@ -35,6 +35,13 @@ export function characterEditor(request, onUse, windowId) {
   let session = 0
   let busy = false
   let saving = false
+  let returnFocus
+
+  function restoreFocus() {
+    const target = returnFocus && returnFocus !== document.body && returnFocus.isConnected ? returnFocus : get('companion')
+    returnFocus = undefined
+    if (target) target.focus()
+  }
 
   function readProfile() {
     return {
@@ -53,6 +60,7 @@ export function characterEditor(request, onUse, windowId) {
   function updateControls() {
     fields.hidden = !profile
     fields.disabled = busy || !profile
+    fields.setAttribute('aria-busy', String(busy))
     const hasWrittenVoice = Boolean(get('traits').value.trim())
     get('tone').disabled = hasWrittenVoice
     get('tone-hint').hidden = !hasWrittenVoice
@@ -160,8 +168,17 @@ export function characterEditor(request, onUse, windowId) {
   async function result(job, current) {
     const { id } = await request('characterJob', { job })
     const deadline = Date.now() + 90_000
+    let failures = 0
     while (current() && Date.now() < deadline) {
-      const reply = await request('characterResult', { id })
+      let reply
+      try {
+        reply = await request('characterResult', { id })
+        failures = 0
+      } catch (error) {
+        if (++failures >= 3) throw error
+        await new Promise(resolve => setTimeout(resolve, 700))
+        continue
+      }
       if (reply.error) throw new Error('Character request failed')
       if (!reply.pending) return reply
       await new Promise(resolve => setTimeout(resolve, 700))
@@ -171,11 +188,13 @@ export function characterEditor(request, onUse, windowId) {
 
   function open(memory) {
     if (dialog.open) return
+    returnFocus = document.activeElement
     session++
     roster = profile = null
     list.replaceChildren()
     get('preview-passage').value = ''
     dialog.showModal()
+    get('companion').setAttribute('aria-expanded', 'true')
     run('正在读取角色…', async current => {
       const saved = await request('characters')
       const selected = await request('character', { id: memory?.characterId || saved.activeId })
@@ -195,7 +214,7 @@ export function characterEditor(request, onUse, windowId) {
       get('memory-draft').value = reply.content.slice(0, 900)
       get('memory-suggestion').hidden = !reply.content
       if (reply.content) get('memory-suggestion').scrollIntoView({ block: 'nearest' })
-    }, memory ? '未能提炼记忆。请确认共读助手在线后重试。' : '未能读取角色。请确认 CoRead 已连接后重试。')
+    }, memory ? '未能提炼记忆。请确认共读助手在线后重试。' : '未能读取角色。请确认共读助手已连接后重试。')
   }
 
   function discard() { return !dirty() || window.confirm('放弃未保存的角色改动？') }
@@ -209,6 +228,10 @@ export function characterEditor(request, onUse, windowId) {
   get('companion').addEventListener('click', () => open())
   get('close-characters').addEventListener('click', close)
   dialog.addEventListener('cancel', event => { event.preventDefault(); close() })
+  dialog.addEventListener('close', () => {
+    get('companion').setAttribute('aria-expanded', 'false')
+    restoreFocus()
+  })
   form.addEventListener('input', updateControls)
   list.addEventListener('change', () => {
     const id = list.value
@@ -272,6 +295,7 @@ export function characterEditor(request, onUse, windowId) {
       roster.activeId = profile.id
       onUse(profile)
       session++
+      returnFocus = get('companion')
       dialog.close()
     }, '切换失败，请重试。', true)
   })
@@ -426,6 +450,7 @@ export function characterEditor(request, onUse, windowId) {
   })
 
   get('preview-character').addEventListener('click', () => {
+    if (busy) return
     const passage = get('preview-passage').value.trim()
     const value = readProfile()
     if (!value.name) { get('character-name').focus(); notice.textContent = '试聊前请给角色取个名字。'; return }

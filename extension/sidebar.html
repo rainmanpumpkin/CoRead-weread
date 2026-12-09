@@ -16,6 +16,10 @@
       --soft: light-dark(#e4efe8, #293c33);
     }
     * { box-sizing: border-box; }
+    .visually-hidden {
+      position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+      overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+    }
     body {
       margin: 0; height: 100dvh; display: flex; flex-direction: column;
       background: var(--paper); color: var(--ink);
@@ -34,6 +38,7 @@
     input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
     .muted { color: var(--muted); font-size: 12px; margin: 0; overflow-wrap: anywhere; }
     #messages { flex: 1; min-height: 0; overflow: auto; padding: 14px; }
+    #messages:focus-visible { outline-offset: -2px; }
     article, .empty { margin: 0 0 12px; overflow-wrap: anywhere; }
     article { padding: 8px 11px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); max-width: 94%; }
     article.user { margin-left: auto; background: var(--soft); }
@@ -76,7 +81,7 @@
       width: 100%; min-width: 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px;
       background: var(--paper); color: var(--ink);
     }
-    .columns { display: grid; align-items: start; gap: 8px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .columns { display: grid; align-items: start; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
     .actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
     .actions select { flex: 1 1 110px; width: auto; }
     .editor details { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 8px; }
@@ -106,21 +111,22 @@
 <body>
   <header>
     <div class="header-row">
-      <h1><button type="button" id="companion" class="plain" aria-haspopup="dialog" aria-label="角色设定">
+      <h1><button type="button" id="companion" class="plain" aria-haspopup="dialog" aria-controls="characters" aria-expanded="false" aria-label="角色设定">
         <img id="companion-avatar" class="avatar" alt="" hidden><span id="companion-name">共读搭子</span><span aria-hidden="true">⌄</span>
       </button></h1>
       <label title="在当前章节停留一会儿后，偶尔就你分享的选段留一句话">
-        <input type="checkbox" id="notes" disabled> 偶尔留言
+        <input type="checkbox" id="notes" aria-describedby="notes-hint" disabled> 偶尔留言
       </label>
+      <span id="notes-hint" class="visually-hidden">在当前章节停留一会儿后，偶尔就你分享的选段留一句话。</span>
     </div>
-    <p id="status" class="muted" role="status">正在连接…</p>
-    <button type="button" id="reload-reader" class="plain" hidden>刷新阅读页</button>
+    <p id="status" class="muted" role="status" aria-atomic="true">正在连接…</p>
+    <button type="button" id="reload-reader" class="plain" title="刷新微信读书页面后重试选段" hidden>刷新阅读页</button>
   </header>
-  <main id="messages" aria-label="共读对话">
+  <main id="messages" aria-label="共读对话" tabindex="0">
     <p class="empty">选一段想聊的话，点「共读」。也可以在这里直接说说你的感受。</p>
   </main>
   <footer>
-    <p id="feedback" class="muted" role="status"></p>
+    <p id="feedback" class="muted" role="status" aria-atomic="true"></p>
     <form id="chat">
       <textarea id="input" aria-label="你的想法" placeholder="说说你怎么想…" maxlength="4000" rows="1"></textarea>
       <button type="submit" id="send">发送</button>
@@ -130,14 +136,15 @@
     <form id="character-form" class="editor">
       <header class="header-row">
         <h2 id="character-title">角色设定</h2>
-        <button type="button" id="close-characters" class="plain">关闭</button>
+        <button type="button" id="close-characters" class="plain" aria-label="关闭角色设定">关闭</button>
       </header>
       <div class="editor-body">
         <div class="actions">
-          <select id="character-list" aria-label="编辑哪个角色" disabled></select>
-          <button type="button" id="new-character" class="quiet" disabled>新建</button>
+          <select id="character-list" aria-label="选择角色" disabled></select>
+          <button type="button" id="new-character" class="quiet" aria-label="新建角色" disabled>新建</button>
         </div>
         <fieldset id="character-fields" disabled hidden>
+          <legend class="visually-hidden">角色信息</legend>
           <div class="field"><label for="character-name">名字</label><input id="character-name" maxlength="32" placeholder="真人、作品角色，或自创名字" required></div>
           <details id="design-section">
             <summary>生成角色</summary>
@@ -186,7 +193,7 @@
             <div class="actions"><img id="draft-avatar" class="avatar" alt="头像预览" hidden>
               <input type="file" id="avatar-file" class="file-input" accept="image/png,image/jpeg,image/webp,image/gif">
               <label for="avatar-file" class="avatar-label">上传图片</label>
-              <button type="button" id="remove-avatar" class="plain" hidden>移除</button>
+              <button type="button" id="remove-avatar" class="plain" hidden>移除头像</button>
             </div>
           </div>
           <details id="example-section">
@@ -211,7 +218,7 @@
             <summary>试聊</summary>
             <div class="field"><label for="preview-passage">试聊选段</label><textarea id="preview-passage" rows="2" maxlength="1800" placeholder="贴一段文字，听听这个角色会怎么读。"></textarea></div>
             <button type="button" id="preview-character" class="quiet">试聊当前设定</button>
-            <p id="preview-result" class="result" aria-live="polite"></p>
+            <p id="preview-result" class="result" aria-live="polite" aria-atomic="true"></p>
           </details>
         </fieldset>
       </div>
@@ -220,7 +227,7 @@
           <button type="submit" id="save-character" disabled>保存</button>
           <button type="button" id="use-character" class="quiet" disabled>切换到此角色</button>
         </div>
-        <p id="character-feedback" class="muted" role="status"></p>
+        <p id="character-feedback" class="muted" role="status" aria-atomic="true"></p>
       </footer>
     </form>
   </dialog>

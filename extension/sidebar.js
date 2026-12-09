@@ -112,15 +112,21 @@ function render(state) {
           const retry = document.createElement('button')
           retry.type = 'button'
           retry.textContent = '重试'
+          retry.setAttribute('aria-label', '重试发送这条消息')
           retry.addEventListener('click', async () => {
+            if (retry.disabled) return
             retry.disabled = true
+            retry.setAttribute('aria-busy', 'true')
+            retry.textContent = '重试中…'
             try {
               await request('retry', { requestId: message.requestId, bookId })
               feedback.textContent = ''
               refresh()
             } catch {
-              feedback.textContent = '重试失败，请确认 CoRead 已启动'
+              feedback.textContent = '重试失败，请确认共读助手已启动'
               retry.disabled = false
+              retry.removeAttribute('aria-busy')
+              retry.textContent = '重试'
             }
           })
           article.append(retry)
@@ -139,11 +145,11 @@ async function refresh() {
   try {
     const state = await request('state')
     if (version !== requestVersion) return
-    const text = { ready: '已连接', working: '正在回复…', offline: '请启动共读助手' }[state.agent]
-    if (status.textContent !== text) status.textContent = text
     const stale = Boolean(state.bookId) && state.readerReady === false
+    let text = { ready: '已连接', working: '正在回复…', offline: '请启动共读助手' }[state.agent] || '正在连接…'
+    if (stale && state.agent === 'ready') text = '选段前请刷新阅读页'
+    if (status.textContent !== text) status.textContent = text
     reloadReader.hidden = !stale
-    if (stale && state.agent === 'ready') status.textContent = '阅读页需刷新后才能选段'
     if (!settingsPending) {
       notes.disabled = false
       notes.checked = state.enabled
@@ -159,8 +165,9 @@ async function refresh() {
       }
     }
   } catch {
-    status.textContent = '未连接，请启动本地接收端'
+    status.textContent = '未连接，请先启动共读助手'
     notes.disabled = true
+    reloadReader.hidden = true
   } finally {
     refreshing = false
     if (refreshAgain) { refreshAgain = false; refresh() }
@@ -182,6 +189,8 @@ async function submit(event) {
   const characterId = sameDraft ? draft.characterId : character?.id
   drafts.set(targetBook, { id, content, characterId, text: input.value })
   send.disabled = true
+  send.setAttribute('aria-busy', 'true')
+  send.textContent = '发送中…'
   input.readOnly = true
   feedback.textContent = '正在发送…'
   try {
@@ -193,12 +202,14 @@ async function submit(event) {
     }
     refresh()
   } catch {
-    const error = '发送失败，草稿已保留。请重新发送。'
+    const error = '发送失败，草稿已保留，请再发一次。'
     drafts.get(targetBook).error = error
     if (bookId === targetBook) feedback.textContent = error
   } finally {
     input.readOnly = false
     send.disabled = false
+    send.removeAttribute('aria-busy')
+    send.textContent = '发送'
     input.focus()
   }
 }
@@ -211,10 +222,21 @@ input.addEventListener('keydown', event => {
   }
 })
 reloadReader.addEventListener('click', async () => {
+  if (reloadReader.disabled) return
   reloadReader.disabled = true
-  try { await request('reloadReader') } catch { feedback.textContent = '未能刷新阅读页，请手动刷新。' }
-  reloadReader.disabled = false
-  refresh()
+  reloadReader.setAttribute('aria-busy', 'true')
+  reloadReader.textContent = '正在刷新…'
+  try {
+    await request('reloadReader')
+    feedback.textContent = '已刷新阅读页。'
+  } catch {
+    feedback.textContent = '未能刷新，请手动刷新阅读页。'
+  } finally {
+    reloadReader.disabled = false
+    reloadReader.removeAttribute('aria-busy')
+    reloadReader.textContent = '刷新阅读页'
+    refresh()
+  }
 })
 
 notes.addEventListener('change', async () => {
@@ -227,7 +249,7 @@ notes.addEventListener('change', async () => {
     feedback.textContent = ''
   } catch {
     notes.checked = !enabled
-    feedback.textContent = '未能保存留言偏好，请重试'
+    feedback.textContent = '未能保存留言设置，请重试'
   } finally {
     settingsPending = false
     refresh()
