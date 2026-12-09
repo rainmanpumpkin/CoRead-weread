@@ -64,6 +64,16 @@
     button.plain { background: transparent; color: var(--accent); white-space: nowrap; }
     button:disabled { cursor: default; opacity: .55; }
     :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    #reload-reader { margin-top: 4px; }
+    .pairing { margin-top: 6px; }
+    .pairing summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+    .pairing form { display: flex; gap: 6px; margin-top: 6px; }
+    .pairing input {
+      flex: 1; min-width: 0; padding: 6px 8px; border: 1px solid var(--line);
+      border-radius: 7px; background: var(--paper); color: var(--ink);
+    }
+    .pairing button { min-height: 32px; }
+    .pairing code { overflow-wrap: anywhere; }
     #feedback:not(:empty) { margin-bottom: 5px; }
     dialog {
       width: min(440px, calc(100% - 20px)); max-height: calc(100dvh - 20px);
@@ -121,6 +131,15 @@
     </div>
     <p id="status" class="muted" role="status" aria-atomic="true">正在连接…</p>
     <button type="button" id="reload-reader" class="plain" title="刷新微信读书页面后重试选段" hidden>刷新阅读页</button>
+    <details id="pairing" class="pairing" hidden>
+      <summary>连接设置</summary>
+      <form id="pairing-form">
+        <label class="visually-hidden" for="pairing-token">配对令牌</label>
+        <input id="pairing-token" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴配对令牌">
+        <button type="submit" id="pairing-save">保存</button>
+      </form>
+      <p class="muted">令牌保存在本机 <code>receiver/inbox/.auth-token</code>，只需粘贴一次。</p>
+    </details>
   </header>
   <main id="messages" aria-label="共读对话" tabindex="0">
     <p class="empty">选一段想聊的话，点「共读」。也可以在这里直接说说你的感受。</p>

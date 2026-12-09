@@ -34,7 +34,9 @@ function bookIdFromUrl(url) {
 }
 
 async function request(path, body) {
+  const { authToken } = await chrome.storage.local.get('authToken')
   const headers = { 'X-CoRead-Client': 'extension' }
+  if (authToken) headers['X-CoRead-Token'] = authToken
   const options = { headers, signal: AbortSignal.timeout(3_000), credentials: 'omit' }
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json'

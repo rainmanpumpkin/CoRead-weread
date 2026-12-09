@@ -50,8 +50,9 @@ npm start
 `claude`、`hy4`、`kimi`、`dashscope`、`glm`、`volcengine`、`ernie`、`grok` 等别名会自动映射到对应预设。火山方舟的模型名通常是控制台里的接入点 ID，不是模型展示名。Gemini 预设使用 `generateContent`（官方已标为 legacy，但当前仍可用）；如果账号只支持新的 Interactions API，可把 `COREAD_API_BASE` 指向 Gemini 的 OpenAI 兼容入口。本地地址可以省略密钥；云端服务必须填写。任何 OpenAI 兼容服务都可以用 `COREAD_PROVIDER=custom` 加自定义 `COREAD_API_BASE` 和 `COREAD_MODEL`，接口路径不是 `/chat/completions` 时可用 `COREAD_API_PATH` 覆盖。终端默认只打印回复对应的请求、书和章节，不打印回复正文；需要排错时设置 `COREAD_DEBUG=1`。`npm run check-api` 只发送一句连通性测试，不会发送阅读记录或角色设定，也不会打印密钥。遇到 401、404、429 或服务端 5xx 时，它会给出对应提示。
 
 1. 打开 `chrome://extensions/`，开启「开发者模式」并「加载已解压的扩展程序」，选择本项目的 `extension/` 目录。如果在升级旧版，重新加载扩展后也要刷新阅读页；侧栏顶部出现「刷新阅读页」时，点它也可以。
-2. 打开 [微信读书网页版](https://weread.qq.com/) 并进入一本书。从 Chrome 工具栏打开 **CoRead** 侧栏。
-3. 在正文里选段，选择「共读」并发送；也可以在侧栏发消息。发送失败时草稿会留在输入框；发送成功但模型未回复时，可用消息旁的「重试」。
+2. 首次连接需要配对：接收端会在 `receiver/inbox/.auth-token` 生成一个只有本机可读的令牌，在项目目录运行 `cat receiver/inbox/.auth-token`，把内容粘到侧栏「连接设置」里。令牌会保存在本机，之后不需要再填；删除该文件并重启接收端可以换新令牌。也可以用 `COREAD_AUTH_TOKEN` 环境变量指定固定令牌。
+3. 打开 [微信读书网页版](https://weread.qq.com/) 并进入一本书。从 Chrome 工具栏打开 **CoRead** 侧栏。
+4. 在正文里选段，选择「共读」并发送；也可以在侧栏发消息。发送失败时草稿会留在输入框；发送成功但模型未回复时，可用消息旁的「重试」。
 
 ## 角色设定
 

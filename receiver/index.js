@@ -2,7 +2,7 @@
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import {
   AGENT_TIMEOUT_MS, READING_TIMEOUT_MS, appendJsonl, baseBookId, chapterKey, inbox, inboxDir,
   readJson, readJsonl, validBookId, writeJson,
@@ -24,10 +24,44 @@ const READING = inbox('reading.json')
 const ANNOTATIONS = inbox('annotations.jsonl')
 const CHAT_INPUT = inbox('chat_input.jsonl')
 const CHAT_OUTPUT = inbox('chat_output.jsonl')
+const AUTH_TOKEN = inbox('.auth-token')
 
 fs.mkdirSync(inboxDir, { recursive: true, mode: 0o700 })
 fs.mkdirSync(CHARACTER_JOBS, { recursive: true, mode: 0o700 })
 try { sweepStaleFiles() } catch { /* maintenance must never block startup */ }
+
+// A per-install secret. Local processes can spoof the extension origin and the
+// static client header, so those only stop web pages; the token is the gate.
+// COREAD_AUTH_TOKEN is for tests and advanced setups; otherwise generate a
+// 0600 file once and keep it stable across restarts.
+let authToken
+function token() {
+  if (authToken) return authToken
+  const fromEnv = process.env.COREAD_AUTH_TOKEN?.trim()
+  if (fromEnv) return authToken = fromEnv
+  try {
+    const saved = fs.readFileSync(AUTH_TOKEN, 'utf8').trim()
+    if (saved) return authToken = saved
+  } catch { /* 首次启动 */ }
+  const fresh = randomBytes(32).toString('base64url')
+  try { fs.writeFileSync(AUTH_TOKEN, fresh + '\n', { mode: 0o600 }) } catch { /* 只读数据目录时退回内存令牌 */ }
+  return authToken = fresh
+}
+
+function digest(value) {
+  return createHash('sha256').update(String(value)).digest()
+}
+
+function authorized(request) {
+  const provided = request.headers['x-coread-token']
+  if (typeof provided !== 'string' || !provided) return false
+  // Hash both sides so length differences cannot leak through timing.
+  return timingSafeEqual(digest(provided), digest(token()))
+}
+
+// Create the file at startup so pairing does not depend on request order.
+token()
+
 
 function settings() {
   return readJson(SETTINGS) || { enabled: false, enabledAt: 0 }
@@ -171,8 +205,8 @@ function enqueueCharacterJob(data, now) {
 }
 
 const server = http.createServer(async (req, res) => {
-  // Only the bundled extension can send browser requests. The custom header is
-  // mandatory even on GET so another website cannot make a simple local request.
+  // Origin and the custom header stop web pages; the pairing token below is what
+  // separates this extension from other local processes.
   const origin = req.headers.origin
   if (req.headers.host !== `127.0.0.1:${server.address().port}`) return json(res, 403, { error: 'Forbidden' })
   if (origin && origin !== EXTENSION_ORIGIN) return json(res, 403, { error: 'Forbidden' })
@@ -181,11 +215,12 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS' && origin === EXTENSION_ORIGIN) {
     res.writeHead(204, {
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, X-CoRead-Client',
+      'Access-Control-Allow-Headers': 'Content-Type, X-CoRead-Client, X-CoRead-Token',
     })
     return res.end()
   }
-  if (req.headers['x-coread-client'] !== 'extension') return json(res, 403, { error: 'Forbidden' })
+  // 静态请求头只能挡住网页；本机其他进程可伪造它，所以必须校验配对令牌。
+  if (!authorized(req)) return json(res, 401, { error: 'Unauthorized' })
   if (req.method === 'GET' && req.url.startsWith('/state?')) {
     const bookId = baseBookId(new URL(req.url, 'http://localhost').searchParams.get('bookId'))
     const character = characterSummary(activeCharacter(characters()))

@@ -10,6 +10,9 @@ const notes = document.getElementById('notes')
 const companion = document.getElementById('companion')
 const companionName = document.getElementById('companion-name')
 const companionAvatar = document.getElementById('companion-avatar')
+const pairing = document.getElementById('pairing')
+const pairingForm = document.getElementById('pairing-form')
+const pairingToken = document.getElementById('pairing-token')
 
 let windowId
 let bookId
@@ -164,8 +167,17 @@ async function refresh() {
         showAvatar(profile.avatar)
       }
     }
-  } catch {
-    status.textContent = '未连接，请先启动共读助手'
+  } catch (error) {
+    if (error?.status === 401) {
+      status.textContent = '需要配对令牌'
+      if (pairing.hidden) {
+        pairing.hidden = false
+        pairing.open = true
+        pairingToken.focus()
+      }
+    } else {
+      status.textContent = '未连接，请先启动共读助手'
+    }
     notes.disabled = true
     reloadReader.hidden = true
   } finally {
@@ -201,10 +213,14 @@ async function submit(event) {
       feedback.textContent = ''
     }
     refresh()
-  } catch {
-    const error = '发送失败，草稿已保留，请再发一次。'
-    drafts.get(targetBook).error = error
-    if (bookId === targetBook) feedback.textContent = error
+  } catch (error) {
+    const text = error?.status === 401 ? '需要配对令牌，请先在上方「连接设置」中粘贴令牌。' : '发送失败，草稿已保留，请再发一次。'
+    drafts.get(targetBook).error = text
+    if (error?.status === 401) {
+      pairing.hidden = false
+      pairing.open = true
+    }
+    if (bookId === targetBook) feedback.textContent = text
   } finally {
     input.readOnly = false
     send.disabled = false
@@ -215,6 +231,20 @@ async function submit(event) {
 }
 
 document.getElementById('chat').addEventListener('submit', submit)
+pairingForm.addEventListener('submit', async event => {
+  event.preventDefault()
+  const value = pairingToken.value.trim()
+  if (!value) {
+    feedback.textContent = '请先粘贴配对令牌。'
+    pairingToken.focus()
+    return
+  }
+  await chrome.storage.local.set({ authToken: value })
+  pairingToken.value = ''
+  pairing.hidden = true
+  feedback.textContent = '配对令牌已保存，正在重新连接…'
+  refresh()
+})
 input.addEventListener('keydown', event => {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault()

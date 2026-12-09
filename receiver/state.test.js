@@ -11,7 +11,7 @@ test('state preserves book isolation, legacy keys, timestamp ties, and freshness
   const inbox = path.join(dir, 'inbox')
   await mkdir(inbox)
   const receiver = spawn(process.execPath, ['receiver/index.js'], {
-    env: { ...process.env, COREAD_DATA_DIR: dir, COREAD_PORT: '0' }, stdio: ['ignore', 'pipe', 'inherit'],
+    env: { ...process.env, COREAD_DATA_DIR: dir, COREAD_PORT: '0', COREAD_AUTH_TOKEN: 'test-token' }, stdio: ['ignore', 'pipe', 'inherit'],
   })
   t.after(async () => {
     const exited = once(receiver, 'exit')
@@ -24,7 +24,7 @@ test('state preserves book isolation, legacy keys, timestamp ties, and freshness
   const rows = [[], [], []]
   const files = ['annotations.jsonl', 'chat_input.jsonl', 'chat_output.jsonl']
   const state = async book => {
-    const response = await fetch(`${endpoint}/state?bookId=${book}`, { headers: { 'X-CoRead-Client': 'extension' } })
+    const response = await fetch(`${endpoint}/state?bookId=${book}`, { headers: { 'X-CoRead-Client': 'extension', 'X-CoRead-Token': 'test-token' } })
     assert.equal(response.status, 200)
     return (await response.json()).messages.map(({ key, timestamp }) => [key, timestamp])
   }
