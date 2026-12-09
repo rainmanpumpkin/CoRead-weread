@@ -47,9 +47,9 @@ On this Mac, Node 24.18, with a local receiver, 100,000 synthetic rows per log a
 | Warm `/state`, p95 | 65.2 ms | 2.1 ms |
 | Cold `/state` | 236 ms | 197 ms |
 | First `/state` after an append | 76 ms | 55 ms |
-| Idle queue pickup, median of 12 synthetic chat writes | 282 ms | 17 ms |
+| Idle queue pickup, median of 12 synthetic chat writes | 282 ms | 17 ms (200-row logs only) |
 
-Queue pickup measures append-to-mock-model-request, excluding inference; 100 ms polling alone measured 71 ms, before adding file events. Live wiki retrieval took about 7–10 seconds for two tested identities. Local Qwen generation and auditions usually took longer than lookup. The changes do not establish 100× end-to-end speed or a 50% code-size reduction. Production JS/HTML/JSON totaled 2,867 lines before this round and about 3,260 afterward, excluding tests.
+Queue pickup measures append-to-mock-model-request, excluding inference; 100 ms polling alone measured 71 ms, before adding file events. A later audit could not reproduce 17 ms with 100,000 rows: the same ~100 B row size that reproduces the cold and after-append figures gives 108–116 ms, and ~310 B rows give 176–190 ms. Only a 200-row log gives ~18 ms, and 17 ms is internally inconsistent with “first `/state` after an append” at 55 ms, since both must reread the appended log. The warm `/state` result (1.7 ms median, 2.1 ms p95) does reproduce. The cold and after-append rows are also row-size dependent: ~310 B rows roughly double them. Live wiki retrieval took about 7–10 seconds for two tested identities. Local Qwen generation and auditions usually took longer than lookup. The changes do not establish 100× end-to-end speed or a 50% code-size reduction. Production JS/HTML/JSON totaled 2,867 lines before this round, about 3,694 at `3fc8628`, and about 3,956 at `45d16a1`, excluding tests.
 
 ## Live voice check
 
