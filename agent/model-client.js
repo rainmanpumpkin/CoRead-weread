@@ -203,6 +203,20 @@ function backoff(baseDelay, attempt) {
   return baseDelay * 2 ** attempt
 }
 
+/**
+ * 解析 Retry-After：既支持秒数，也支持 HTTP-date（RFC 9110）。
+ * 返回 null 表示头缺失或无法解析，调用方改用指数退避。
+ */
+export function retryAfterMs(value, now = Date.now()) {
+  const header = typeof value === 'string' ? value.trim() : ''
+  if (!header) return null
+  const seconds = Number(header)
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000
+  const at = Date.parse(header)
+  if (!Number.isFinite(at)) return null
+  return Math.max(0, at - now)
+}
+
 async function discard(response) {
   try { await response.body?.cancel() } catch { /* 已读或不可取消 */ }
 }
@@ -260,10 +274,18 @@ function openAIRequest(config, fetchImpl) {
       return fetchImpl(url, { method: 'POST', headers, body: JSON.stringify(payload), signal })
     },
     parse(data) {
-      const text = textFromContent(data?.choices?.[0]?.message?.content)
+      const choice = data?.choices?.[0]
+      const text = textFromContent(choice?.message?.content)
+      // finish_reason=length 时可能只有部分正文，仍按可用内容返回。
       if (text.trim()) return text
       const message = providerError(data)
       if (message) throw new Error(`模型接口返回错误：${message}`)
+      const refusal = choice?.message?.refusal
+      if (typeof refusal === 'string' && refusal.trim()) throw new Error(`模型拒绝回答：${refusal.trim()}`)
+      if (choice?.finish_reason === 'content_filter') throw new Error('模型因内容安全策略未返回内容（content_filter）')
+      if (!Array.isArray(data?.choices) || data.choices.length === 0) {
+        throw new Error('模型接口没有返回候选结果（choices 为空）')
+      }
       return ''
     },
   }
@@ -327,9 +349,12 @@ function anthropicRequest(config, fetchImpl) {
   return {
     jsonFallback: false,
     async send({ messages, instruction, maxTokens, temperature, signal }) {
-      const payload = { model: config.model, max_tokens: maxTokens, messages: mergeAnthropicMessages(messages) }
+      // Anthropic 要求 max_tokens ≥ 1、temperature 落在 0–1；超出范围会被直接拒绝。
+      // 这里做保守截断，避免把明显非法的参数原样发给接口。
+      const safeMaxTokens = Math.max(1, Math.floor(maxTokens) || 1)
+      const payload = { model: config.model, max_tokens: safeMaxTokens, messages: mergeAnthropicMessages(messages) }
       if (instruction) payload.system = instruction
-      if (temperature !== undefined) payload.temperature = temperature
+      if (temperature !== undefined) payload.temperature = Math.min(1, Math.max(0, temperature))
       return fetchImpl(url, {
         method: 'POST',
         headers: {
@@ -343,7 +368,12 @@ function anthropicRequest(config, fetchImpl) {
     },
     parse(data) {
       const parts = Array.isArray(data?.content) ? data.content : []
-      return parts.map(part => typeof part?.text === 'string' ? part.text : '').join('')
+      // 只拼接文本块；thinking/tool_use 等非文本块忽略。
+      const text = parts.map(part => typeof part?.text === 'string' ? part.text : '').join('')
+      if (text.trim()) return text
+      const reason = data?.stop_reason
+      if (reason && reason !== 'end_turn') throw new Error(`Anthropic 没有返回文本（stop_reason：${reason}）`)
+      return ''
     },
   }
 }
@@ -384,9 +414,9 @@ async function complete(adapter, request, { retries, baseDelay, key }) {
       lastError = await httpError(response, key)
       break
     }
-    const retryAfter = Number(response.headers.get('retry-after'))
+    const retryAfter = retryAfterMs(response.headers.get('retry-after'))
     await discard(response)
-    await delay(Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter * 1000 : backoff(baseDelay, attempt), request.signal)
+    await delay(retryAfter ?? backoff(baseDelay, attempt), request.signal)
     attempt++
   }
   throw lastError ?? new Error('模型请求失败')

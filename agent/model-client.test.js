@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import { once } from 'node:events'
 import { test } from 'node:test'
-import { createModelClient, detectProvider, resolveConfig } from './model-client.js'
+import { createModelClient, detectProvider, resolveConfig, retryAfterMs } from './model-client.js'
 
 async function serve(handler) {
   const server = http.createServer(handler)
@@ -21,6 +21,19 @@ function body(handler) {
     await handler(JSON.parse(Buffer.concat(chunks).toString() || '{}'), request, response)
   }
 }
+
+async function fixedReply(t, reply, { env = {}, options = {} } = {}) {
+  const server = await serve(body(async (_payload, _request, response) => {
+    response.end(JSON.stringify(reply))
+  }))
+  t.after(server.close)
+  return createModelClient(
+    { COREAD_API_KEY: 'k', COREAD_API_BASE: server.base, COREAD_MODEL: 'm', ...env },
+    { retries: 0, ...options },
+  )
+}
+
+const ask = client => client.chat({ instruction: 's', messages: [{ role: 'user', content: 'x' }] })
 
 test('provider presets, inference, and local key exemption', () => {
   assert.equal(detectProvider('https://generativelanguage.googleapis.com/v1beta'), 'gemini')
@@ -198,9 +211,98 @@ test('MiniMax uses its chatcompletion path and surfaces base_resp errors', async
   assert.equal(url, '/text/chatcompletion_v2')
 
   const failing = await serve(body(async (_payload, _request, response) => {
-    response.end(JSON.stringify({ base_resp: { status_code: 1004, status_msg: 'invalid api key' } }))
+    response.end(JSON.stringify({ base_resp: { status_code: '1004', status_msg: 'invalid api key' } }))
   }))
   t.after(failing.close)
   const broken = createModelClient({ COREAD_PROVIDER: 'minimax', COREAD_API_KEY: 'k', COREAD_API_BASE: failing.base }, { retries: 0 })
   await assert.rejects(broken.chat({ instruction: 's', messages: [{ role: 'user', content: 'x' }] }), /invalid api key/)
+
+  const zero = await serve(body(async (_payload, _request, response) => {
+    response.end(JSON.stringify({ base_resp: { status_code: '0' }, choices: [{ message: { content: 'ok-again' } }] }))
+  }))
+  t.after(zero.close)
+  const healthy = createModelClient({ COREAD_PROVIDER: 'minimax', COREAD_API_KEY: 'k', COREAD_API_BASE: zero.base })
+  assert.equal(await ask(healthy), 'ok-again')
+})
+
+test('OpenAI accepts content arrays and explains empty or filtered responses', async t => {
+  const partial = await fixedReply(t, {
+    choices: [{ message: { content: [{ type: 'text', text: '甲' }, { type: 'text', text: '乙' }] }, finish_reason: 'length' }],
+  })
+  assert.equal(await ask(partial), '甲乙')
+
+  const empty = await fixedReply(t, { choices: [] })
+  await assert.rejects(ask(empty), /choices 为空/)
+
+  const filtered = await fixedReply(t, { choices: [{ message: { content: '' }, finish_reason: 'content_filter' }] })
+  await assert.rejects(ask(filtered), /content_filter/)
+
+  const refused = await fixedReply(t, { choices: [{ message: { content: null, refusal: '无法协助' } }] })
+  await assert.rejects(ask(refused), /无法协助/)
+})
+
+test('Retry-After supports both seconds and HTTP-date', async t => {
+  const now = Date.UTC(2026, 0, 1, 0, 0, 0)
+  assert.equal(retryAfterMs('2', now), 2000)
+  assert.equal(retryAfterMs(new Date(now + 30_000).toUTCString(), now), 30_000)
+  assert.equal(retryAfterMs(new Date(now - 30_000).toUTCString(), now), 0)
+  assert.equal(retryAfterMs('not-a-date', now), null)
+  assert.equal(retryAfterMs('', now), null)
+
+  let calls = 0
+  const server = await serve(body(async (_payload, _request, response) => {
+    calls++
+    if (calls === 1) {
+      // 过去的时间点应视为「立即可重试」，而不是掉进指数退避。
+      response.writeHead(429, { 'Retry-After': new Date(Date.now() - 60_000).toUTCString() })
+      response.end('{"error":{"message":"slow down"}}')
+      return
+    }
+    response.end(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }))
+  }))
+  t.after(server.close)
+  const client = createModelClient(
+    { COREAD_API_KEY: 'k', COREAD_API_BASE: server.base, COREAD_MODEL: 'm' },
+    { retries: 2, retryBaseDelayMs: 5000 },
+  )
+  const started = Date.now()
+  assert.equal(await ask(client), 'ok')
+  assert.equal(calls, 2)
+  assert.ok(Date.now() - started < 1000, 'a past HTTP-date should not wait for exponential backoff')
+})
+
+test('Anthropic clamps temperature and max_tokens into the accepted ranges', async t => {
+  const payloads = []
+  const server = await serve(body(async (payload, _request, response) => {
+    payloads.push(payload)
+    response.end(JSON.stringify({ content: [{ type: 'text', text: 'ok' }] }))
+  }))
+  t.after(server.close)
+  const client = createModelClient({ COREAD_PROVIDER: 'anthropic', COREAD_API_KEY: 'k', COREAD_API_BASE: server.base, COREAD_MODEL: 'claude' })
+  await client.chat({ instruction: 's', messages: [{ role: 'user', content: 'x' }], maxTokens: 0, temperature: 1.8 })
+  await client.chat({ instruction: 's', messages: [{ role: 'user', content: 'x' }], temperature: -0.4 })
+  assert.equal(payloads[0].max_tokens, 1)
+  assert.equal(payloads[0].temperature, 1)
+  assert.equal(payloads[1].temperature, 0)
+})
+
+test('Anthropic skips non-text blocks and reports abnormal stop reasons', async t => {
+  const mixed = await fixedReply(t, {
+    content: [{ type: 'thinking', thinking: '内部推理' }, { type: 'text', text: '好' }],
+    stop_reason: 'end_turn',
+  }, { env: { COREAD_PROVIDER: 'anthropic' } })
+  assert.equal(await ask(mixed), '好')
+
+  const refused = await fixedReply(t, { content: [], stop_reason: 'refusal' }, { env: { COREAD_PROVIDER: 'anthropic' } })
+  await assert.rejects(ask(refused), /refusal/)
+})
+
+test('Gemini returns partial text on MAX_TOKENS and reports candidate safety stops', async t => {
+  const partial = await fixedReply(t, {
+    candidates: [{ content: { parts: [{ text: '半句' }] }, finishReason: 'MAX_TOKENS' }],
+  }, { env: { COREAD_PROVIDER: 'gemini' } })
+  assert.equal(await ask(partial), '半句')
+
+  const blocked = await fixedReply(t, { candidates: [{ finishReason: 'SAFETY' }] }, { env: { COREAD_PROVIDER: 'gemini' } })
+  await assert.rejects(ask(blocked), /SAFETY/)
 })
