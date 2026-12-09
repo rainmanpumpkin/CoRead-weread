@@ -13,6 +13,11 @@ const companionAvatar = document.getElementById('companion-avatar')
 const pairing = document.getElementById('pairing')
 const pairingForm = document.getElementById('pairing-form')
 const pairingToken = document.getElementById('pairing-token')
+const pairingFileButton = document.getElementById('pairing-file-button')
+const pairingFile = document.getElementById('pairing-file')
+const extensionVersion = document.getElementById('extension-version')
+
+extensionVersion.textContent = `当前扩展 v${chrome.runtime.getManifest().version}。`
 
 let windowId
 let bookId
@@ -148,6 +153,7 @@ async function refresh() {
   try {
     const state = await request('state')
     if (version !== requestVersion) return
+    if (feedback.textContent.startsWith('配对令牌已保存')) feedback.textContent = ''
     const stale = Boolean(state.bookId) && state.readerReady === false
     let text = { ready: '已连接', working: '正在回复…', offline: '请启动共读助手' }[state.agent] || '正在连接…'
     if (stale && state.agent === 'ready') text = '选段前请刷新阅读页'
@@ -231,11 +237,11 @@ async function submit(event) {
 }
 
 document.getElementById('chat').addEventListener('submit', submit)
-pairingForm.addEventListener('submit', async event => {
-  event.preventDefault()
-  const value = pairingToken.value.trim()
+const cleanToken = value => value.replace(/[\s\u200b-\u200d\ufeff"'`]/gu, '')
+async function saveToken(raw) {
+  const value = cleanToken(raw || '')
   if (!value) {
-    feedback.textContent = '请先粘贴配对令牌。'
+    feedback.textContent = '请先粘贴配对令牌，或选择 .auth-token 文件。'
     pairingToken.focus()
     return
   }
@@ -244,6 +250,16 @@ pairingForm.addEventListener('submit', async event => {
   pairing.hidden = true
   feedback.textContent = '配对令牌已保存，正在重新连接…'
   refresh()
+}
+pairingForm.addEventListener('submit', async event => {
+  event.preventDefault()
+  await saveToken(pairingToken.value)
+})
+pairingFileButton.addEventListener('click', () => pairingFile.click())
+pairingFile.addEventListener('change', async () => {
+  const file = pairingFile.files?.[0]
+  pairingFile.value = ''
+  if (file) await saveToken(await file.text())
 })
 input.addEventListener('keydown', event => {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
@@ -291,3 +307,13 @@ chrome.windows.getCurrent().then(window => {
   refresh()
   setInterval(refresh, 1_000)
 })
+
+// A changed sidebar file can load while Chrome still runs the previous
+// background worker, which silently lacks the token header. Ask the worker
+// whether it is the new one; if not, say so instead of showing a bare 401.
+chrome.runtime.sendMessage({ action: 'version' }).then(reply => {
+  if (reply?.ok && reply.data?.token === true) return
+  status.textContent = '请重新加载扩展'
+  feedback.textContent = '扩展已在磁盘上更新，请在 chrome://extensions 重新加载 CoRead。'
+  pairing.hidden = false
+}).catch(() => {})

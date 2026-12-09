@@ -65,6 +65,7 @@ function readingContext(reader) {
 
 async function handleMessage(message, sender) {
   if (sender.url === sidebarUrl) {
+    if (message.action === 'version') return { version: chrome.runtime.getManifest().version, token: true }
     if (message.action === 'state') {
       const reader = await readingTab(message.windowId)
       const bookId = reader?.bookId || ''

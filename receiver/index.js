@@ -52,11 +52,24 @@ function digest(value) {
   return createHash('sha256').update(String(value)).digest()
 }
 
+let lastAuthNote = 0
+function noteAuth(reason) {
+  const now = Date.now()
+  if (now - lastAuthNote < 5_000) return
+  lastAuthNote = now
+  console.warn(`[auth] ${reason}`)
+}
+
 function authorized(request) {
   const provided = request.headers['x-coread-token']
-  if (typeof provided !== 'string' || !provided) return false
+  if (typeof provided !== 'string' || !provided) {
+    noteAuth('missing token')
+    return false
+  }
   // Hash both sides so length differences cannot leak through timing.
-  return timingSafeEqual(digest(provided), digest(token()))
+  const ok = timingSafeEqual(digest(provided), digest(token()))
+  if (!ok) noteAuth(`token mismatch (length ${provided.length})`)
+  return ok
 }
 
 // Create the file at startup so pairing does not depend on request order.

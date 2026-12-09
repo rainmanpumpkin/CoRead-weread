@@ -137,8 +137,10 @@
         <label class="visually-hidden" for="pairing-token">配对令牌</label>
         <input id="pairing-token" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴配对令牌">
         <button type="submit" id="pairing-save">保存</button>
+        <button type="button" id="pairing-file-button" class="quiet">选择文件</button>
+        <input id="pairing-file" type="file" accept=".auth-token,text/plain" hidden>
       </form>
-      <p class="muted">令牌保存在本机 <code>receiver/inbox/.auth-token</code>，只需粘贴一次。</p>
+      <p class="muted">令牌保存在本机 <code>receiver/inbox/.auth-token</code>，只需设置一次。也可以直接选择这个文件。<span id="extension-version"></span></p>
     </details>
   </header>
   <main id="messages" aria-label="共读对话" tabindex="0">
