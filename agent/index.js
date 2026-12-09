@@ -13,6 +13,7 @@ import {
 import { characterVoice, directQuestion, MEMORY_PROMPT, memoryRewrite, readingReply, READING_REPLY_PROMPT, spokenReply } from './character-prompts.js'
 import { designCharacter } from './character-design.js'
 import { recall } from './scripts/recall.js'
+import { createModelClient } from './model-client.js'
 
 const dir = path.dirname(fileURLToPath(import.meta.url))
 const annotationsFile = inbox('annotations.jsonl')
@@ -25,11 +26,11 @@ const readingFile = inbox('reading.json')
 const settingsFile = inbox('settings.json')
 const attemptFile = inbox('last-note-attempt.json')
 
-const apiKey = process.env.COREAD_API_KEY
-const apiBase = (process.env.COREAD_API_BASE || '').replace(/\/$/, '')
-const model = process.env.COREAD_MODEL || 'gpt-4o'
-if (!apiKey || !apiBase) {
-  console.error('请在 agent/.env 中配置 COREAD_API_KEY 和 COREAD_API_BASE')
+let client
+try {
+  client = createModelClient(process.env)
+} catch (error) {
+  console.error(error.message)
   process.exit(1)
 }
 
@@ -67,24 +68,7 @@ async function respondAsCharacter(profile, messages, options = {}) {
 }
 
 async function callModel(messages, { instruction = systemInstruction(), maxTokens = 900, temperature, json = false, signal = AbortSignal.timeout(45_000) } = {}) {
-  const payload = { model, messages: [{ role: 'system', content: instruction }, ...messages], max_tokens: maxTokens, temperature }
-  const send = body => fetch(`${apiBase}/chat/completions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-    body: JSON.stringify(body),
-    signal,
-  })
-  let response = await send(json ? { ...payload, response_format: { type: 'json_object' } } : payload)
-  if (json && [400, 422].includes(response.status)) {
-    await response.body?.cancel()
-    response = await send(payload)
-  }
-  if (!response.ok) throw new Error(`模型 API 返回 ${response.status}`)
-  const data = await response.json()
-  const content = data.choices?.[0]?.message?.content
-  const reply = typeof content === 'string' ? content.trim() : ''
-  if (!reply) throw new Error('模型没有返回可显示的回复')
-  return reply
+  return client.chat({ messages, instruction, maxTokens, temperature, json, signal })
 }
 
 function threadKey(context = {}) {

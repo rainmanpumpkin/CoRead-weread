@@ -13,6 +13,7 @@
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
+import { createModelClient } from '../model-client.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const AGENT_DIR = path.join(__dirname, '..')
@@ -20,20 +21,16 @@ const SKILL_VERSION = '1.0.3'
 const GATEWAY = 'https://i.weread.qq.com/api/agent/gateway'
 
 const WEREAD_KEY = process.env.WEREAD_API_KEY
-const API_KEY = process.env.COREAD_API_KEY
-const API_BASE = (process.env.COREAD_API_BASE || '').replace(/\/$/, '')
-const MODEL = process.env.COREAD_MODEL || 'gpt-4o'
+let client
+try {
+  client = createModelClient(process.env)
+} catch (error) {
+  console.error('❌', error.message)
+  process.exit(1)
+}
 
 if (!WEREAD_KEY) {
   console.error('❌ 请设置 WEREAD_API_KEY 环境变量')
-  process.exit(1)
-}
-if (!API_KEY) {
-  console.error('❌ 请设置 COREAD_API_KEY 环境变量')
-  process.exit(1)
-}
-if (!API_BASE) {
-  console.error('❌ 请设置 COREAD_API_BASE 环境变量（如 https://api.openai.com/v1）')
   process.exit(1)
 }
 
@@ -140,20 +137,7 @@ ${highlightsSample}
 ## 书架概览
 （列出在读 + 读过的代表性书目，附简短说明）`
 
-  const resp = await fetch(`${API_BASE}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'authorization': `Bearer ${API_KEY}`,
-    },
-    body: JSON.stringify({
-      model: MODEL,
-      messages: [{ role: 'user', content: prompt }],
-      max_tokens: 1024,
-    }),
-  })
-  const data = await resp.json()
-  return data.choices?.[0]?.message?.content || ''
+  return client.chat({ messages: [{ role: 'user', content: prompt }], maxTokens: 1024, temperature: 0.4 })
 }
 
 // ── main ────────────────────────────────────────────────────────────────────

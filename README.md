@@ -4,7 +4,7 @@
 
 ## 开始共读
 
-需要 **Node.js 22.9+**、**桌面 Chrome 127+** 和一个支持 OpenAI Chat Completions 的模型接口。扩展不适用于 Android 上的 Chrome 或微信读书 App。
+需要 **Node.js 22.9+**、**桌面 Chrome 127+**，以及一个 OpenAI 兼容接口、Google Gemini 原生接口或 Anthropic Claude 原生接口。扩展不适用于 Android 上的 Chrome 或微信读书 App。
 
 ```bash
 git clone https://github.com/rainmanpumpkin/CoRead-weread.git
@@ -17,11 +17,37 @@ node receiver/index.js
 ```bash
 cd agent
 cp .env.example .env   # 已有 .env 时跳过
-# 编辑 .env：设置 COREAD_API_KEY、COREAD_API_BASE 和 COREAD_MODEL
+# 编辑 .env：填入 COREAD_API_KEY，按需选择 COREAD_PROVIDER
+npm run check-api      # 先确认接口、密钥和模型名可用
 npm start
 ```
 
-例如，`COREAD_API_BASE=https://api.openai.com/v1` 搭配 `COREAD_MODEL=gpt-4o`。使用本地 Ollama 时，接口可以填 `http://127.0.0.1:11434/v1`，密钥填 `ollama`，模型填本机已安装的名称。
+`COREAD_PROVIDER` 可省略，程序会根据 `COREAD_API_BASE` 自动判断。常见配置：
+
+| 服务商 | 配置 |
+| --- | --- |
+| OpenAI | `COREAD_PROVIDER=openai`、`COREAD_MODEL=gpt-4o` |
+| Anthropic Claude | `COREAD_PROVIDER=claude`、`COREAD_MODEL=claude-sonnet-5-5` |
+| Gemini（原生） | `COREAD_PROVIDER=gemini`、`COREAD_MODEL=gemini-3-flash` |
+| Gemini（OpenAI 兼容） | `COREAD_API_BASE=https://generativelanguage.googleapis.com/v1beta/openai` |
+| DeepSeek | `COREAD_PROVIDER=deepseek`、`COREAD_MODEL=deepseek-chat` |
+| Kimi | `COREAD_PROVIDER=kimi`、`COREAD_MODEL=moonshot-v1-8k` |
+| 通义千问 | `COREAD_PROVIDER=qwen`、`COREAD_MODEL=qwen-plus` |
+| 智谱 GLM | `COREAD_PROVIDER=glm`、`COREAD_MODEL=glm-4-plus` |
+| 腾讯混元 Hy4 | `COREAD_PROVIDER=hy4`、`COREAD_MODEL=hy4-flash` |
+| 腾讯混元（其他） | `COREAD_PROVIDER=hunyuan`、`COREAD_MODEL=hunyuan-turbos-latest` |
+| MiniMax | `COREAD_PROVIDER=minimax`、`COREAD_MODEL=MiniMax-M2.7` |
+| 豆包 / 火山方舟 | `COREAD_PROVIDER=doubao`、`COREAD_MODEL=你的接入点 ID` |
+| 文心 / 千帆 | `COREAD_PROVIDER=baidu`、`COREAD_MODEL=ernie-4.0-8k` |
+| 阶跃星辰 | `COREAD_PROVIDER=stepfun`、`COREAD_MODEL=step-2-16k` |
+| 零一万物 Yi | `COREAD_PROVIDER=yi`、`COREAD_MODEL=yi-large` |
+| Groq | `COREAD_PROVIDER=groq`、`COREAD_MODEL=llama-3.3-70b-versatile` |
+| Mistral | `COREAD_PROVIDER=mistral`、`COREAD_MODEL=mistral-large-latest` |
+| xAI Grok | `COREAD_PROVIDER=grok`、`COREAD_MODEL=grok-4.7` |
+| OpenRouter | `COREAD_PROVIDER=openrouter`、`COREAD_MODEL=openai/gpt-4o` |
+| Ollama（本地） | `COREAD_API_BASE=http://127.0.0.1:11434/v1`、`COREAD_MODEL=qwen2.5:7b-instruct` |
+
+`claude`、`hy4`、`kimi`、`dashscope`、`glm`、`volcengine`、`ernie`、`grok` 等别名会自动映射到对应预设。火山方舟的模型名通常是控制台里的接入点 ID，不是模型展示名。Gemini 预设使用 `generateContent`（官方已标为 legacy，但当前仍可用）；如果账号只支持新的 Interactions API，可把 `COREAD_API_BASE` 指向 Gemini 的 OpenAI 兼容入口。本地地址可以省略密钥；云端服务必须填写。任何 OpenAI 兼容服务都可以用 `COREAD_PROVIDER=custom` 加自定义 `COREAD_API_BASE` 和 `COREAD_MODEL`，接口路径不是 `/chat/completions` 时可用 `COREAD_API_PATH` 覆盖。`npm run check-api` 只发送一句连通性测试，不会发送阅读记录或角色设定，也不会打印密钥。遇到 401、404、429 或服务端 5xx 时，它会给出对应提示。
 
 1. 打开 `chrome://extensions/`，开启「开发者模式」并「加载已解压的扩展程序」，选择本项目的 `extension/` 目录。如果在升级旧版，重新加载扩展后也要刷新阅读页；侧栏顶部出现「刷新阅读页」时，点它也可以。
 2. 打开 [微信读书网页版](https://weread.qq.com/) 并进入一本书。从 Chrome 工具栏打开 **CoRead** 侧栏。
@@ -46,7 +72,7 @@ npm start
 
 - 当前书的讨论使用你明确分享的选段，以及同书同章节的近期对话。浏览器里的章节与位置只用于确定对话归属和判断是否适合留言。模型提示要求避免剧透；模型仍可能出错。
 - 选段和对话保存在本机 `receiver/inbox/`，讨论摘记保存在 `receiver/books/`。升级不会删除旧记录；旧版未绑定书籍的聊天可以在离开阅读页后从侧栏查看。CoRead 不会在微信读书发布划线或想法，也不再抓取章节正文或读取旧章节缓存。
-- 角色、头像和已保存的记忆保存在 `receiver/inbox/characters.json`。所配置的模型服务会收到请求所需的选段、对话、相关摘记及角色文字设定。主动留言按角色口吻写，只以你分享的选段、附言及该选段的直接回复为依据；头像不发给模型。生成、试聊与提炼记忆的临时请求会在五分钟后由共读助手清理。如果希望模型处理也留在本机，使用本地模型接口。
+- 角色、头像和已保存的记忆保存在 `receiver/inbox/characters.json`。所配置的模型服务（OpenAI 兼容服务或 Gemini）会收到请求所需的选段、对话、相关摘记及角色文字设定。主动留言按角色口吻写，只以你分享的选段、附言及该选段的直接回复为依据；头像不发给模型。生成、试聊与提炼记忆的临时请求会在五分钟后由共读助手清理。如果希望模型处理也留在本机，使用本地模型接口。
 - 联网生成时，公开资料站点可能收到角色名和来源作品名，指定网页会收到普通的公开网页请求。微信读书选段留在当前 Chrome 窗口的参考列表，直到移除、保存使用这些选段的草稿或关闭窗口。网页和参考选段只用于角色生成，不会作为共读对话或记忆发送。
 - 本地接收端监听 `127.0.0.1:7239`，历史和写入接口限制浏览器跨来源访问。`agent/.env`、阅读记录和个人画像由 `.gitignore` 排除。
 

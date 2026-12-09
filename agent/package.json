@@ -6,6 +6,7 @@
   "main": "index.js",
   "scripts": {
     "start": "node --env-file-if-exists=.env index.js",
-    "coldstart": "node --env-file-if-exists=.env scripts/coldstart.js"
+    "coldstart": "node --env-file-if-exists=.env scripts/coldstart.js",
+    "check-api": "node --env-file-if-exists=.env scripts/check-api.js"
   }
 }
