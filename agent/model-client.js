@@ -199,8 +199,29 @@ export function scrub(value, key) {
   return secret ? text.split(secret).join('[已隐藏]') : text
 }
 
+/** 统一脱敏：密钥本身、URL userinfo 和常见查询串密钥字段。 */
+export function redactText(value, key) {
+  return scrub(value, key)
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/giu, '$1[已隐藏]@')
+    .replace(/([?&](?:key|api_key|api-key|access_token)=)[^&\s]*/giu, '$1[已隐藏]')
+}
+
+function redactor(key) {
+  return value => redactText(value, key)
+}
+
 function backoff(baseDelay, attempt) {
   return baseDelay * 2 ** attempt
+}
+
+export const MAX_BODY_BYTES = 1024 * 1024
+const MAX_RETRY_DELAY_MS = 30_000
+const DEFAULT_TIMEOUT_MS = 60_000
+
+function tooLargeError(limit) {
+  const error = new Error(`模型接口返回的内容过大（超过 ${limit} 字节）`)
+  error.name = 'BodyTooLargeError'
+  return error
 }
 
 /**
@@ -221,9 +242,37 @@ async function discard(response) {
   try { await response.body?.cancel() } catch { /* 已读或不可取消 */ }
 }
 
+/** 有上限地读取响应体；超过 limit 时取消读取并抛错。 */
+async function readLimited(response, limit = MAX_BODY_BYTES) {
+  const declared = Number(response.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > limit) {
+    await discard(response)
+    throw tooLargeError(limit)
+  }
+  if (!response.body) return ''
+  const reader = response.body.getReader()
+  const chunks = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > limit) {
+        await reader.cancel().catch(() => {})
+        throw tooLargeError(limit)
+      }
+      chunks.push(Buffer.from(value))
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
 async function detailOf(response) {
   try {
-    const text = (await response.text()).slice(0, 1200)
+    const text = (await readLimited(response)).slice(0, 1200)
     try {
       const parsed = JSON.parse(text)
       const message = parsed?.error?.message ?? parsed?.message ?? parsed?.msg
@@ -233,8 +282,8 @@ async function detailOf(response) {
   } catch { return '' }
 }
 
-async function httpError(response, key) {
-  const detail = scrub(await detailOf(response), key).replace(/\s+/gu, ' ').trim().slice(0, 300)
+async function httpError(response, redact) {
+  const detail = redact(await detailOf(response)).replace(/\s+/gu, ' ').trim().slice(0, 300)
   const status = response.status
   const message = status === 401 || status === 403 ? '密钥被拒绝或无权访问该模型'
     : status === 404 ? '找不到该模型或接口路径，请检查 COREAD_MODEL 与 COREAD_API_BASE'
@@ -259,7 +308,7 @@ function providerError(data) {
   return typeof message === 'string' && message ? message : ''
 }
 
-function openAIRequest(config, fetchImpl) {
+function openAIRequest(config, fetchImpl, redact) {
   const url = `${config.base}${config.path}`
   return {
     jsonFallback: true,
@@ -271,7 +320,8 @@ function openAIRequest(config, fetchImpl) {
       if (config.key) headers.Authorization = `Bearer ${config.key}`
       if (config.organization) headers['OpenAI-Organization'] = config.organization
       if (config.project) headers['OpenAI-Project'] = config.project
-      return fetchImpl(url, { method: 'POST', headers, body: JSON.stringify(payload), signal })
+      // redirect: 'error' 防止 307/308 把密钥与私有提示词转发到其他主机。
+      return fetchImpl(url, { method: 'POST', headers, body: JSON.stringify(payload), signal, redirect: 'error' })
     },
     parse(data) {
       const choice = data?.choices?.[0]
@@ -279,9 +329,9 @@ function openAIRequest(config, fetchImpl) {
       // finish_reason=length 时可能只有部分正文，仍按可用内容返回。
       if (text.trim()) return text
       const message = providerError(data)
-      if (message) throw new Error(`模型接口返回错误：${message}`)
+      if (message) throw new Error(`模型接口返回错误：${redact(message)}`)
       const refusal = choice?.message?.refusal
-      if (typeof refusal === 'string' && refusal.trim()) throw new Error(`模型拒绝回答：${refusal.trim()}`)
+      if (typeof refusal === 'string' && refusal.trim()) throw new Error(`模型拒绝回答：${redact(refusal.trim())}`)
       if (choice?.finish_reason === 'content_filter') throw new Error('模型因内容安全策略未返回内容（content_filter）')
       if (!Array.isArray(data?.choices) || data.choices.length === 0) {
         throw new Error('模型接口没有返回候选结果（choices 为空）')
@@ -303,7 +353,7 @@ function mergeContents(messages, assistantRole) {
   return contents
 }
 
-function geminiRequest(config, fetchImpl) {
+function geminiRequest(config, fetchImpl, redact) {
   const model = config.model.replace(/^models\//u, '')
   const url = `${config.base}/models/${encodeURIComponent(model)}:generateContent`
   return {
@@ -319,6 +369,7 @@ function geminiRequest(config, fetchImpl) {
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': config.key },
         body: JSON.stringify(payload),
         signal,
+        redirect: 'error',
       })
     },
     parse(data) {
@@ -326,7 +377,7 @@ function geminiRequest(config, fetchImpl) {
       const text = Array.isArray(parts) ? parts.map(part => typeof part?.text === 'string' ? part.text : '').join('') : ''
       if (text.trim()) return text
       const reason = data?.promptFeedback?.blockReason || data?.candidates?.[0]?.finishReason
-      if (reason) throw new Error(`Gemini 没有返回内容（${reason}）`)
+      if (reason) throw new Error(`Gemini 没有返回内容（${redact(reason)}）`)
       return ''
     },
   }
@@ -344,7 +395,7 @@ function mergeAnthropicMessages(messages) {
   return merged
 }
 
-function anthropicRequest(config, fetchImpl) {
+function anthropicRequest(config, fetchImpl, redact) {
   const url = `${config.base}/messages`
   return {
     jsonFallback: false,
@@ -364,6 +415,7 @@ function anthropicRequest(config, fetchImpl) {
         },
         body: JSON.stringify(payload),
         signal,
+        redirect: 'error',
       })
     },
     parse(data) {
@@ -372,13 +424,13 @@ function anthropicRequest(config, fetchImpl) {
       const text = parts.map(part => typeof part?.text === 'string' ? part.text : '').join('')
       if (text.trim()) return text
       const reason = data?.stop_reason
-      if (reason && reason !== 'end_turn') throw new Error(`Anthropic 没有返回文本（stop_reason：${reason}）`)
+      if (reason && reason !== 'end_turn') throw new Error(`Anthropic 没有返回文本（stop_reason：${redact(reason)}）`)
       return ''
     },
   }
 }
 
-async function complete(adapter, request, { retries, baseDelay, key }) {
+async function complete(adapter, request, { retries, baseDelay, maxRetryDelayMs, redact }) {
   let useJson = request.json
   let fallbackUsed = false
   let attempt = 0
@@ -390,15 +442,20 @@ async function complete(adapter, request, { retries, baseDelay, key }) {
       response = await adapter.send({ ...request, json: useJson })
     } catch (error) {
       if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw error
-      lastError = new Error(`无法连接模型接口：${error.message}`, { cause: error })
+      lastError = new Error(`无法连接模型接口：${redact(error.message)}`, { cause: error })
       if (attempt >= retries) break
-      await delay(backoff(baseDelay, attempt), request.signal)
+      await delay(Math.min(backoff(baseDelay, attempt), maxRetryDelayMs), request.signal)
       attempt++
       continue
     }
     if (response.ok) {
       let data
-      try { data = await response.json() } catch { throw new Error('模型接口返回了无法解析的内容') }
+      try {
+        data = JSON.parse(await readLimited(response))
+      } catch (error) {
+        if (error?.name === 'BodyTooLargeError' || error?.name === 'AbortError' || error?.name === 'TimeoutError') throw error
+        throw new Error('模型接口返回了无法解析的内容')
+      }
       const reply = adapter.parse(data)
       if (typeof reply === 'string' && reply.trim()) return reply.trim()
       throw new Error('模型没有返回可显示的回复')
@@ -411,12 +468,13 @@ async function complete(adapter, request, { retries, baseDelay, key }) {
       continue
     }
     if (!RETRYABLE.has(response.status) || attempt >= retries) {
-      lastError = await httpError(response, key)
+      lastError = await httpError(response, redact)
       break
     }
     const retryAfter = retryAfterMs(response.headers.get('retry-after'))
     await discard(response)
-    await delay(retryAfter ?? backoff(baseDelay, attempt), request.signal)
+    // 对 Retry-After 设上限，避免恶意响应把客户端挂起过久。
+    await delay(Math.min(retryAfter ?? backoff(baseDelay, attempt), maxRetryDelayMs), request.signal)
     attempt++
   }
   throw lastError ?? new Error('模型请求失败')
@@ -425,23 +483,28 @@ async function complete(adapter, request, { retries, baseDelay, key }) {
 /**
  * 创建模型客户端。返回值不会暴露密钥。
  * @param {Record<string, string | undefined>} env
- * @param {{ fetchImpl?: typeof fetch, retries?: number, retryBaseDelayMs?: number }} [options]
+ * @param {{ fetchImpl?: typeof fetch, retries?: number, retryBaseDelayMs?: number, maxRetryDelayMs?: number, timeoutMs?: number }} [options]
  */
 export function createModelClient(env = process.env, options = {}) {
   const config = resolveConfig(env)
   const fetchImpl = options.fetchImpl || globalThis.fetch
   const retries = options.retries ?? 2
   const baseDelay = options.retryBaseDelayMs ?? 500
-  const adapter = config.nativeAnthropic ? anthropicRequest(config, fetchImpl)
-    : config.nativeGemini ? geminiRequest(config, fetchImpl)
-      : openAIRequest(config, fetchImpl)
+  const maxRetryDelayMs = options.maxRetryDelayMs ?? MAX_RETRY_DELAY_MS
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const redact = redactor(config.key)
+  const adapter = config.nativeAnthropic ? anthropicRequest(config, fetchImpl, redact)
+    : config.nativeGemini ? geminiRequest(config, fetchImpl, redact)
+      : openAIRequest(config, fetchImpl, redact)
   return {
     provider: config.provider,
     label: config.label,
     base: config.base,
     model: config.model,
     async chat({ messages, instruction = '', maxTokens = 900, temperature, json = false, signal } = {}) {
-      return complete(adapter, { messages, instruction, maxTokens, temperature, json, signal }, { retries, baseDelay, key: config.key })
+      const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : null
+      const composedSignal = signal && timeoutSignal ? AbortSignal.any([signal, timeoutSignal]) : signal ?? timeoutSignal
+      return complete(adapter, { messages, instruction, maxTokens, temperature, json, signal: composedSignal }, { retries, baseDelay, maxRetryDelayMs, redact })
     },
   }
 }

@@ -10,12 +10,21 @@
  * 只发送一句用于连通性检查的短提示，不会发送任何阅读记录或角色设定，也不会打印密钥。
  */
 
-import { createModelClient, scrub } from '../model-client.js'
+import { createModelClient, redactText } from '../model-client.js'
 
 const secret = process.env.COREAD_API_KEY
 function safe(value) {
-  // 同时隐藏密钥本身和 URL 查询参数里的常见密钥字段。
-  return scrub(value, secret).replace(/([?&](?:key|api_key|api-key|access_token)=)[^&]*/giu, '$1[已隐藏]')
+  return redactText(value, secret)
+}
+
+function displayBase(base) {
+  try {
+    // 只展示 origin + pathname，避免把查询串或 userinfo 里的凭据打印出来。
+    const url = new URL(base)
+    return `${url.origin}${url.pathname}`
+  } catch {
+    return safe(base)
+  }
 }
 
 let client
@@ -27,7 +36,7 @@ try {
 }
 
 console.log(`服务商：${client.label}（${client.provider}）`)
-console.log(`接口：${safe(client.base)}`)
+console.log(`接口：${displayBase(client.base)}`)
 console.log(`模型：${client.model}`)
 console.log('正在测试连接…')
 

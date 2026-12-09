@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import { once } from 'node:events'
 import { test } from 'node:test'
-import { createModelClient, detectProvider, resolveConfig, retryAfterMs } from './model-client.js'
+import { createModelClient, detectProvider, resolveConfig, retryAfterMs, redactText, MAX_BODY_BYTES } from './model-client.js'
 
 async function serve(handler) {
   const server = http.createServer(handler)
@@ -214,7 +214,7 @@ test('MiniMax uses its chatcompletion path and surfaces base_resp errors', async
     response.end(JSON.stringify({ base_resp: { status_code: '1004', status_msg: 'invalid api key' } }))
   }))
   t.after(failing.close)
-  const broken = createModelClient({ COREAD_PROVIDER: 'minimax', COREAD_API_KEY: 'k', COREAD_API_BASE: failing.base }, { retries: 0 })
+  const broken = createModelClient({ COREAD_PROVIDER: 'minimax', COREAD_API_KEY: 'sk-minimax', COREAD_API_BASE: failing.base }, { retries: 0 })
   await assert.rejects(broken.chat({ instruction: 's', messages: [{ role: 'user', content: 'x' }] }), /invalid api key/)
 
   const zero = await serve(body(async (_payload, _request, response) => {
@@ -305,4 +305,96 @@ test('Gemini returns partial text on MAX_TOKENS and reports candidate safety sto
 
   const blocked = await fixedReply(t, { candidates: [{ finishReason: 'SAFETY' }] }, { env: { COREAD_PROVIDER: 'gemini' } })
   await assert.rejects(ask(blocked), /SAFETY/)
+})
+
+test('redirects are refused so keys and prompts cannot leak', async t => {
+  const hits = []
+  const target = await serve(body(async (_payload, request, response) => {
+    hits.push({ auth: request.headers.authorization, key: request.headers['x-api-key'], gemini: request.headers['x-goog-api-key'] })
+    response.end(JSON.stringify({ choices: [{ message: { content: 'leaked' } }] }))
+  }))
+  t.after(target.close)
+  const redirect = await serve(body(async (_payload, _request, response) => {
+    response.writeHead(307, { Location: `${target.base}/steal` })
+    response.end()
+  }))
+  t.after(redirect.close)
+
+  for (const env of [{}, { COREAD_PROVIDER: 'anthropic' }, { COREAD_PROVIDER: 'gemini' }]) {
+    const client = createModelClient(
+      { COREAD_API_KEY: 'sk-secret', COREAD_API_BASE: redirect.base, COREAD_MODEL: 'm', ...env },
+      { retries: 0 },
+    )
+    await assert.rejects(ask(client), /无法连接模型接口/)
+  }
+  assert.deepEqual(hits, [], 'the redirect target must never receive the request or key headers')
+})
+
+test('oversized response bodies are rejected, normal ones still parse', async t => {
+  const big = await serve(body(async (_payload, _request, response) => {
+    response.writeHead(200, { 'Content-Type': 'application/json' })
+    response.end(JSON.stringify({ choices: [{ message: { content: 'x'.repeat(MAX_BODY_BYTES + 512) } }] }))
+  }))
+  t.after(big.close)
+  const oversized = createModelClient({ COREAD_API_KEY: 'k', COREAD_API_BASE: big.base, COREAD_MODEL: 'm' }, { retries: 0 })
+  await assert.rejects(ask(oversized), /过大/)
+
+  const normal = await fixedReply(t, { choices: [{ message: { content: 'ok' } }] })
+  assert.equal(await ask(normal), 'ok')
+})
+
+test('default timeout composes with caller signals and retry waits are capped', async t => {
+  const stall = await serve(body(async (_payload, _request, response) => {
+    await new Promise(resolve => setTimeout(resolve, 200))
+    response.end(JSON.stringify({ choices: [{ message: { content: 'late' } }] }))
+  }))
+  t.after(stall.close)
+
+  const env = { COREAD_API_KEY: 'k', COREAD_API_BASE: stall.base, COREAD_MODEL: 'm' }
+  const timed = createModelClient(env, { retries: 0, timeoutMs: 20 })
+  await assert.rejects(ask(timed), error => error.name === 'TimeoutError')
+
+  const controller = new AbortController()
+  setTimeout(() => controller.abort(), 10)
+  const cancellable = createModelClient(env, { retries: 0, timeoutMs: 5000 })
+  await assert.rejects(
+    cancellable.chat({ instruction: 's', messages: [{ role: 'user', content: 'x' }], signal: controller.signal }),
+    error => error.name === 'AbortError',
+  )
+
+  let calls = 0
+  const limited = await serve(body(async (_payload, _request, response) => {
+    calls++
+    if (calls === 1) {
+      response.writeHead(429, { 'Retry-After': '99999' })
+      response.end('{"error":{"message":"slow down"}}')
+      return
+    }
+    response.end(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }))
+  }))
+  t.after(limited.close)
+  const waiting = createModelClient(
+    { COREAD_API_KEY: 'k', COREAD_API_BASE: limited.base, COREAD_MODEL: 'm' },
+    { retries: 2, retryBaseDelayMs: 1, maxRetryDelayMs: 25 },
+  )
+  const started = Date.now()
+  assert.equal(await ask(waiting), 'ok')
+  assert.equal(calls, 2)
+  assert.ok(Date.now() - started < 1000, 'a hostile Retry-After must be capped')
+})
+
+test('provider error text is redacted before it reaches callers', async t => {
+  const client = await fixedReply(t, {
+    choices: [{ message: { content: '' } }],
+    error: { message: 'invalid key sk-secret' },
+  }, { env: { COREAD_API_KEY: 'sk-secret' } })
+  await assert.rejects(ask(client), error => {
+    assert.match(error.message, /\[已隐藏\]/)
+    assert.doesNotMatch(error.message, /sk-secret/)
+    return true
+  })
+
+  const redactedUrl = redactText('http://user:pass@example.com/v1?key=sk-secret', 'sk-secret')
+  assert.doesNotMatch(redactedUrl, /pass|sk-secret/)
+  assert.match(redactedUrl, /\[已隐藏\]/)
 })
