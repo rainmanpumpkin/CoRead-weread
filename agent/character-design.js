@@ -82,6 +82,25 @@ function maskNames(value, names) {
   return value
 }
 
+const habitMeta = /(?:角色|玩家|原型|演员|声优|配音|作者|编剧|创作者|制作组?|设计师?|设定|剧情|故事|作品|原作|系列|粉丝|观众|读者|评论|评价|媒体|游戏|动画|漫画|电影|小说|台词|战斗|技能|关卡|对话)/u
+const habitAnalytic = /这(?:反映|体现|折射|象征|代表)了?/u
+const habitDisposition = /(?:避免|拒绝|不愿|不敢|不轻易)(?:直接)?(?:说出|表达|谈论|提及|承认|面对)(?:自己的|我的)?(?:真实)?(?:感受|想法|情感|过去|需要|脆弱)|(?:保持|拉开|维持)(?:一定|一段|适当)?的?(?:距离|界限|边界)|(?:先|首先)(?:肯定|认同|同意|附和|承认|迎合|赞美|夸奖)(?:一下)?(?:对方|你|读者|他人)?的?(?:观点|看法|说法|假设|判断|结论|立场|情绪|感受|担忧)|别轻易(?:相信|信任|透露|交出)/u
+const habitMindReading = /(?:寻找|猜测|揣测|推测|判断|评估|检验|验证|观察)[^。]{0,10}(?:动机|弱点|内心|心思|真实想法|真实感受|真实意图|真诚|性格)|(?:观察|看|留意)[^。]{0,6}(?:表情|肢体|反应|神态)/u
+const habitBiography = /(?:奴隶|吸血鬼|精灵|矮人|地精|种族|童年|往事|身世|故乡|王国|城堡|过去的生活|过去的经历|过去的记忆)/u
+const sentenceMove = /先|再|然后|最后|开头|收尾|结尾|句尾|半句|一句|句|短句|长句|反问|停顿|转折|改口|重复|措辞|字眼|语气|点明|点破|拆穿|顺着|接住|接话|说|问|答|停|补|落|收|把|拿|用/u
+const turnRemark = /话|句|说|问|答|结论|说法|判断|观点|措辞|字眼|半句|反问|接|点明|点破|拆穿|改口|把|拿|判断/u
+const rhythmShape = /句|半句|半拍|开头|结尾|收尾|反问|停顿|转折|短句|长句|判断|后果|代价|措辞|字眼|语气|句尾/u
+const lensOpening = /^(?:我)?(?:留[意心]|注意|看|读|找|盯|观察)/u
+
+function directionalHabit(aspect, line) {
+  if (habitMeta.test(line) || habitAnalytic.test(line) || habitDisposition.test(line) || habitMindReading.test(line) || habitBiography.test(line)) return false
+  if (/^先(?:听|等)(?:他|她|对方|你|读者)/u.test(line)) return false
+  if (aspect === 'lens') return lensOpening.test(line)
+  if (aspect === 'stance') return !/^(?:我|本人)/u.test(line) && sentenceMove.test(line) && turnRemark.test(line)
+  if (aspect === 'rhythm') return !/^(?:我|本人)/u.test(line) && sentenceMove.test(line) && rhythmShape.test(line)
+  return true
+}
+
 function derivedRhythm(lines) {
   const speeches = lines.map(([, kind, content]) => kind === dialogueKind ? content.split('|').slice(1).join('|').trim() : content)
     .map(speech => speech.replace(/\s*\([^()]*\)\s*$/u, '').replace(/^["“「『]|["”」』]$/gu, '').trim())
@@ -91,16 +110,47 @@ function derivedRhythm(lines) {
   const average = sentences.reduce((total, line) => total + line.length, 0) / sentences.length
   const questions = (speeches.join('').match(/[？?]/gu) || []).length / sentences.length
   const exclaims = (speeches.join('').match(/[！!]/gu) || []).length / sentences.length
-  const opening = average >= 24 ? '句子偏长，常在一句里再套一层解释' : average <= 10 ? '多用短句' : '句子长短相间'
-  const closing = questions >= 0.3 ? '常用反问收尾' : exclaims >= 0.2 ? '偶尔用感叹加重语气' : '落到一句判断就停'
+  const opening = average >= 24 ? '句子偏长，一句话里再套一层解释' : average <= 10 ? '多用短句' : '句子长短相间'
+  const closing = questions >= 0.3 ? '用反问收尾' : exclaims >= 0.2 ? '偶尔用感叹加重语气' : '说完判断就停'
   return `${opening}；${closing}。`
+}
+
+function definiteSpeech(value) {
+  return value
+    .replace(/^(?:这(?:说明|意味着|表明|表示)|所以|因此)[，,]?\s*/u, '')
+    .replace(/^确实[，,]\s*/u, '')
+    .replace(/(?:可能|也许|或许|似乎|大概)/gu, '')
+    .replace(/(?:有时候|有时)/gu, '')
+    .replace(/\s{2,}/gu, ' ')
+    .trim()
+}
+
+function sharesContent(value, reader) {
+  const compact = input => comparable(input).replace(/[^\p{Script=Han}\p{L}\p{N}]/gu, '')
+  const source = compact(reader)
+  const candidate = compact(value)
+  const skip = /[的了是我他她你它这那就也还又在和与把被给对从到说看里上下中一二两不没有]/u
+  for (let i = 0; i <= candidate.length - 2; i++) {
+    const pair = candidate.slice(i, i + 2)
+    if (skip.test(pair[0]) || skip.test(pair[1])) continue
+    if (source.includes(pair)) return true
+  }
+  return false
 }
 
 function checkedExample({ reader, cues }, observation, reply, safe) {
   const insight = comparable(observation)
-  if (!insight || insight === comparable(reply) || insight.length < 8 || comparable(reader).includes(insight)) return null
-  if (!cues.some(cue => reply.includes(cue)) || comparable(reply).includes(comparable(reader))) return null
-  if (reply.length > 100 || /[?？\n]|(?:你这样|你多心|读者[：:]|搭子[：:]|回复[：:]|可用细节[：:])|https?:\/\/|```|【/u.test(reply) || !safe(reader) || !safe(reply)) return null
+  if (!insight || insight === comparable(reply) || insight.length < 8) return null
+  const copied = comparable(reader).includes(insight)
+  const onTopic = cues.some(cue => reply.includes(cue)) || sharesContent(reply, reader)
+  if (!onTopic || comparable(reply).includes(comparable(reader))) return null
+  if (copied && !/(?:不能|失去|再也|就得|只能|无法|没|不用|不必|晚了|错过)/u.test(reply)) return null
+  if (reply.length > 100 || reply.length < 6 || /[?？\n]|(?:你这样|你多心|读者[：:]|搭子[：:]|回复[：:]|可用细节[：:])|https?:\/\/|```|【/u.test(reply) || !safe(reader) || !safe(reply)) return null
+  const hedged = /(?:未必|不一定|某种程度上|在某种程度上)/u
+  const analytic = /(?:这(?:反映|体现|折射|象征|代表|说明|意味着|表明|表示)了?|双刃剑|取决于|见仁见智|因人而异)/u
+  const biography = /(?:奴隶|吸血鬼|精灵|矮人|地精|种族|童年|往事|身世|角色|玩家|台词|战斗技能)/u
+  if (hedged.test(observation) || hedged.test(reply) || analytic.test(observation) || analytic.test(reply)) return null
+  if (biography.test(observation) || biography.test(reply)) return null
   if (reader.split(/[。！？]/u).some(sentence => sentence.length >= 8 && reply.includes(sentence))) return null
   const restatement = reader.split(/[。！？]/u).findLast(Boolean)?.replace(/^我(?:觉得|看)/u, '')
   if (restatement?.length >= 5 && reply.includes(restatement)) return null
@@ -169,6 +219,7 @@ export async function designCharacter(job, signal, callModel, lookup = character
       if (/\b(?:the character|the original (?:person|speaker)|the role|the player)\b|(?:该|这个|原作)角色/iu.test(line)) continue
       if (!/\p{Script=Han}/u.test(line)) continue
       if (/\bmy (?:own )?(?:childhood|past|identity|backstory|origins|memories|mother|father|family|life)\b|(?:我的|自己的|本人的)(?:童年|过去|身世|记忆|母亲|父亲|家庭|经历)/iu.test(line)) continue
+      if (!directionalHabit(aspect, line)) continue
       if (/[‘’‚‛]|重复使用|口头禅|常说|那句|台词|增强.*(?:真实感|张力|戏剧性)|角色(?:形象|塑造|真实感)|演技|观众|内心(?:矛盾|挣扎)|展示(?:我的|自己的)|显示(?:我的|自己的)|显出我的|显得自己/iu.test(line)) continue
       if (/["“”「」『』\n]|\.{3}|…|\bfor example\b|例如|比如|如[说同]|(?:^|\s)['‘][^'’]+['’](?=\s|[.,!?]|$)/iu.test(line)) continue
       if (/(?:轻视|贬低|歧视|瞧不起|看不起|鄙视|憎恨|仇视)[^。]{0,16}(?:种族|精灵|人类|矮人|地精|兽人|侏儒|族群|外族|平民|贵族|弱者|穷人|富人)/u.test(line)) continue
@@ -203,7 +254,7 @@ export async function designCharacter(job, signal, callModel, lookup = character
   }, 750, 0.55)
   const voice = Object.entries(aspects).flatMap(([key, label]) => {
     const proposed = text(raw?.[key], 200)
-    const line = safe(proposed) && !/^(?:阅读习惯|说话节奏|接话方式|容易走样的写法)[。.]?$/u.test(proposed) ? proposed : ''
+    const line = safe(proposed) && !/^(?:阅读习惯|说话节奏|接话方式|容易走样的写法)[。.]?$/u.test(proposed) && directionalHabit(key, proposed) ? proposed : ''
     return line ? [`${label}：${line}`] : []
   })
   if (hasWikiVoice && !habits.lens) return { references: { ...references, notices: [...references.notices, 'voice-unavailable'] } }
@@ -214,11 +265,11 @@ export async function designCharacter(job, signal, callModel, lookup = character
   const traits = [...(safePreference ? [`读者偏好（优先）：${preferences}`] : []), ...voice].reduce((result, line) =>
     result.length + line.length + 1 > 900 ? result : result ? `${result}\n${line}` : line, '')
   const sample = async (scene, index, retry = false) => {
-    const cue = `Name ${scene.cues[0]} in your reply. ${index ? 'Give a specific reason you disagree.' : 'Add an inference that the reader did not already make.'} observation must be a new sentence, not a copy of the reader.`
-    const retryHint = retry ? ' Make one statement ending in 。 rather than asking or repeating the object. Do not reuse the reader\'s sentence in observation.' : ''
+    const cue = `reply 里必须出现「${scene.cues[0]}」，说一句你会当面说的话：点明这个动作让谁少了什么选择，或者接下来谁必须做什么。${index ? '还要给出一个具体的反对理由。' : '补一个读者没有说出的推断。'} observation 只写这段选段里已经出现的动作，不能拿设定、往事或身份来补。reply 只用一句陈述：不要用「可能」「也许」「或许」「似乎」「大概」「未必」，不要用「因此」「这让他/她」「失去了……的机会」这类分析句式，不要以「这说明」「这意味着」「这反映了」开头，也不要提问。`
+    const retryHint = retry ? ' Make one statement ending in 。 rather than asking or repeating the object. Do not reuse the reader\'s sentence in observation. 用中文写一句确定的后果，不要用「可能」「也许」「或许」「似乎」「大概」「未必」，不要用「这说明」「这意味着」「这反映了」开头。' : ''
     const result = await ask(`${REVIEW_VOICE_PROMPT}\nActing directions:\n${traits}\n${cue}${retryHint}`, { 读者: scene.reader }, 250, retry ? 0.2 : 0.35).catch(() => null)
     signal.throwIfAborted()
-    const observation = text(result?.observation, 160), reply = text(result?.reply, 240)
+    const observation = definiteSpeech(text(result?.observation, 160)), reply = definiteSpeech(text(result?.reply, 240))
     return checkedExample(scene, observation, reply, safe)
   }
   const kept = []
