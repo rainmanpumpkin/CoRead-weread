@@ -1,10 +1,10 @@
 {
   "manifest_version": 3,
   "name": "CoRead - AI共读",
-  "version": "0.2.0",
+  "version": "0.5.1",
   "description": "在微信读书网页版和 AI 共读，只分享你选中的段落。",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzQzpI9vIjtPOL0DrMaYvri2ECEdaeLVwH2tjgairVm/oSgETh/4KcXBRHBMRmdbpqAWfkdQ+Ja39kQ0wVVRU1CqRqNnLhxeFMxmLIlxYAFSjE/9u2KipIdxBzSvWjPzCEO/NUqWeKqOu80vtGZpUWEzGWrhRh5vxl/uIdbrdSSNiQDfq/T9fdGG44uWtUZ2V8Bzj7JrnxzO5UflvhNN7tMdP0YToxmro5WEou3/stKIM97zYR9YzhcfCx2A60hUwILwjpD/pV8QmmsC1/mKuIEN5sH76kSORWX+jlXGojr+2IHTrOYEZomjvhvoFLW3RJFAH6+ExB18L4oDcw9AjEwIDAQAB",
-  "permissions": ["sidePanel"],
+  "permissions": ["sidePanel", "storage"],
   "side_panel": {
     "default_path": "sidebar.html"
   },

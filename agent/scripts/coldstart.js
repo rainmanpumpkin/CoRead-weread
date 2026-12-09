@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 /**
  * CoRead 冷启动脚本
- * 用途：通过 weread API 全量拉取书架、划线、想法，生成 profile.md 阅读画像初稿。
+ * 用途：通过 weread API 拉取书架和划线样本，生成 profile.md 阅读画像初稿。
  *
  * 使用：
  *   export WEREAD_API_KEY=wrk-xxxxxxxx
- *   export GEMINI_API_KEY=AIza-xxxxxxxx
+ *   export COREAD_API_KEY=...
+ *   export COREAD_API_BASE=https://api.openai.com/v1
  *   node agent/scripts/coldstart.js
  */
 
@@ -93,21 +94,7 @@ async function fetchBookmarks(bookId) {
   }
 }
 
-// ── 4. 拉取某本书的想法 ────────────────────────────────────────────────────
-async function fetchReviews(bookId) {
-  const reviews = []
-  let synckey = 0
-  while (true) {
-    const data = await wereadCall({ api_name: '/review/list/mine', bookid: bookId, count: 100, synckey })
-    if (data.reviews) reviews.push(...data.reviews)
-    if (!data.hasMore) break
-    synckey = data.synckey
-    await new Promise(r => setTimeout(r, 200))
-  }
-  return reviews
-}
-
-// ── 5. 用 LLM API 蒸馏阅读画像 ──────────────────────────────────────────────
+// ── 4. 用 LLM API 蒸馏阅读画像 ──────────────────────────────────────────────
 async function distillProfile(shelfBooks, notebookBooks, sampleHighlights) {
   console.log('🤖 正在蒸馏阅读画像...')
 

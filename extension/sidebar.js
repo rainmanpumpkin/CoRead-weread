@@ -1,9 +1,15 @@
+import { characterEditor } from './characters.js'
+
 const messages = document.getElementById('messages')
 const status = document.getElementById('status')
+const reloadReader = document.getElementById('reload-reader')
 const feedback = document.getElementById('feedback')
 const input = document.getElementById('input')
 const send = document.getElementById('send')
 const notes = document.getElementById('notes')
+const companion = document.getElementById('companion')
+const companionName = document.getElementById('companion-name')
+const companionAvatar = document.getElementById('companion-avatar')
 
 let windowId
 let bookId
@@ -13,12 +19,41 @@ let refreshAgain = false
 let settingsPending = false
 const drafts = new Map()
 let requestVersion = 0
+let character
+let avatarLoaded = false
 
 async function request(action, data = {}) {
   const reply = await chrome.runtime.sendMessage({ action, windowId, ...data })
-  if (!reply?.ok) throw new Error('Receiver unavailable')
+  if (!reply?.ok) throw Object.assign(new Error('Receiver unavailable'), { status: reply?.status })
   return reply.data
 }
+
+function showAvatar(avatar) {
+  companionAvatar.hidden = !avatar
+  if (avatar) companionAvatar.src = avatar
+  else companionAvatar.removeAttribute('src')
+}
+
+function setCharacter(next) {
+  if (!next) return
+  if (character?.id !== next.id || character.revision !== next.revision) {
+    character = next
+    companionName.textContent = next.name
+    companion.setAttribute('aria-label', `${next.name} · 角色设定`)
+    avatarLoaded = 'avatar' in next
+    showAvatar(next.avatar)
+  }
+  if (!avatarLoaded && 'avatar' in next) {
+    avatarLoaded = true
+    showAvatar(next.avatar)
+  }
+}
+
+const editCharacter = characterEditor(request, profile => {
+  requestVersion++
+  setCharacter(profile)
+  refresh()
+}, () => windowId)
 
 function paragraph(text, className = '') {
   const element = document.createElement('p')
@@ -33,6 +68,7 @@ function render(state) {
   const changedBook = bookId !== state.bookId
   const atBottom = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 28
   const last = state.messages.at(-1)
+  const originals = new Map(state.messages.filter(message => message.role !== 'assistant').map(message => [message.requestId, message]))
   const retried = new Set(state.messages.map(message => message.retryOf).filter(Boolean))
   renderedKeys = keys
   if (changedBook && bookId !== undefined) {
@@ -53,11 +89,26 @@ function render(state) {
       article.append(paragraph(message.content, 'muted'), paragraph(message.selectedText))
       if (message.userNote) article.append(paragraph(message.userNote, 'muted'))
     } else {
-      if (message.kind === 'note') article.append(paragraph('页边留言', 'muted'))
+      const original = originals.get(message.requestId)
+      if (message.role === 'assistant') {
+        const name = message.characterName || '共读搭子'
+        const meta = document.createElement('div')
+        meta.className = 'reply-meta'
+        meta.append(paragraph(message.kind === 'note' ? `${name} · 页边留言` : name, 'muted'))
+        if (!message.kind && (original?.userNote || original?.role === 'user')) {
+          const remember = document.createElement('button')
+          remember.type = 'button'
+          remember.className = 'plain'
+          remember.textContent = '提炼记忆'
+          remember.addEventListener('click', () => editCharacter({ bookId: state.bookId,
+            requestId: message.requestId, characterId: message.characterId || 'default' }))
+          meta.append(remember)
+        }
+        article.append(meta)
+      }
       article.append(paragraph(message.content))
       if (message.kind === 'error' && message.requestId && !retried.has(message.requestId)) {
-        const original = state.messages.find(item => item.role !== 'assistant' && item.requestId === message.requestId)
-        if (original) {
+        if (originals.has(message.requestId)) {
           const retry = document.createElement('button')
           retry.type = 'button'
           retry.textContent = '重试'
@@ -90,11 +141,23 @@ async function refresh() {
     if (version !== requestVersion) return
     const text = { ready: '已连接', working: '正在回复…', offline: '请启动共读助手' }[state.agent]
     if (status.textContent !== text) status.textContent = text
+    const stale = Boolean(state.bookId) && state.readerReady === false
+    reloadReader.hidden = !stale
+    if (stale && state.agent === 'ready') status.textContent = '阅读页需刷新后才能选段'
     if (!settingsPending) {
       notes.disabled = false
       notes.checked = state.enabled
     }
+    setCharacter(state.character)
     render(state)
+    if (!avatarLoaded && character) {
+      const requested = character
+      const profile = await request('character', { id: requested.id }).catch(() => null)
+      if (character === requested && profile?.revision === requested.revision) {
+        avatarLoaded = true
+        showAvatar(profile.avatar)
+      }
+    }
   } catch {
     status.textContent = '未连接，请启动本地接收端'
     notes.disabled = true
@@ -114,13 +177,15 @@ async function submit(event) {
   }
   const targetBook = bookId
   const draft = drafts.get(targetBook)
-  const id = draft?.content === content ? draft.id : crypto.randomUUID()
-  drafts.set(targetBook, { id, content, text: input.value })
+  const sameDraft = draft?.content === content
+  const id = sameDraft ? draft.id : crypto.randomUUID()
+  const characterId = sameDraft ? draft.characterId : character?.id
+  drafts.set(targetBook, { id, content, characterId, text: input.value })
   send.disabled = true
   input.readOnly = true
   feedback.textContent = '正在发送…'
   try {
-    await request('chat', { id, content, bookId: targetBook })
+    await request('chat', { id, content, bookId: targetBook, characterId })
     drafts.delete(targetBook)
     if (bookId === targetBook) {
       input.value = ''
@@ -138,13 +203,20 @@ async function submit(event) {
   }
 }
 
-document.querySelector('form').addEventListener('submit', submit)
+document.getElementById('chat').addEventListener('submit', submit)
 input.addEventListener('keydown', event => {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault()
     input.form.requestSubmit()
   }
 })
+reloadReader.addEventListener('click', async () => {
+  reloadReader.disabled = true
+  try { await request('reloadReader') } catch { feedback.textContent = '未能刷新阅读页，请手动刷新。' }
+  reloadReader.disabled = false
+  refresh()
+})
+
 notes.addEventListener('change', async () => {
   const enabled = notes.checked
   settingsPending = true

@@ -19,7 +19,14 @@ function readingContext() {
   }
 }
 
-chrome.runtime.onMessage.addListener((message, sender, respond) => {
+async function sendMessage(message) {
+  // Chrome can invalidate this content script while the reader tab stays open.
+  try { return await globalThis.chrome?.runtime?.sendMessage(message) } catch { return null }
+}
+
+const reloadHint = 'CoRead 已重新加载，请刷新阅读页后再选段。'
+
+globalThis.chrome?.runtime?.onMessage?.addListener((message, sender, respond) => {
   if (message.action === 'readingContext' && readerPath.test(location.pathname)) respond(readingContext())
 })
 
@@ -34,7 +41,7 @@ function postReading() {
     ...context, location: `${viewId}:${pageRevision}`,
     active: document.visibilityState === 'visible' && readerPath.test(location.pathname),
   }
-  chrome.runtime.sendMessage({ action: 'reading', data }).catch(() => {})
+  void sendMessage({ action: 'reading', data })
 }
 
 function readingChanged() {
@@ -46,7 +53,7 @@ function readingChanged() {
 document.addEventListener('visibilitychange', postReading)
 window.addEventListener('hashchange', readingChanged)
 window.addEventListener('pagehide', () => {
-  chrome.runtime.sendMessage({ action: 'reading', data: { active: false } }).catch(() => {})
+  void sendMessage({ action: 'reading', data: { active: false } })
 })
 document.addEventListener('click', event => {
   if (event.target.closest?.('.renderTarget_pager_button, .readerControls_item.catalog')) readingChanged()
@@ -91,29 +98,37 @@ function showAnnotationPopup(anchor, selectedText) {
     <textarea aria-label="你的想法" placeholder="写下你的想法（可选）" maxlength="4000" rows="2"
       style="width:100%;box-sizing:border-box;padding:6px;font:inherit;resize:vertical"></textarea>
     <div role="status" style="font-size:12px;color:#555"></div>
-    <div style="display:flex;gap:12px;justify-content:flex-end;margin-top:6px">
-      <button type="button">取消</button><button type="button">发送</button>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;margin-top:6px">
+      <button type="button">加入角色参考</button><button type="button">取消</button><button type="button">发送</button>
     </div>`
   panel.querySelector('p').textContent = selectedText
   const note = panel.querySelector('textarea')
   const status = panel.querySelector('[role="status"]')
-  const [cancel, send] = panel.querySelectorAll('button')
+  const [capture, cancel, send] = panel.querySelectorAll('button')
   cancel.addEventListener('click', removePopup)
   panel.addEventListener('keydown', event => {
     if (event.key === 'Escape') removePopup()
   })
+  capture.addEventListener('click', async () => {
+    capture.disabled = send.disabled = true
+    const reply = await sendMessage({ action: 'captureCharacterReference', data: { ...context, selectedText } })
+    capture.disabled = send.disabled = false
+    status.textContent = !reply?.ok ? (globalThis.chrome?.runtime?.id ? '加入失败，请重试。' : reloadHint) : reply.data.limit
+      ? '已收集 4 段，可在角色设定中移除。' : `已收集 ${reply.data.count} 段角色参考。`
+    if (reply?.ok && !reply.data.limit) capture.disabled = true
+  })
   send.addEventListener('click', async () => {
-    chrome.runtime.sendMessage({ action: 'openPanel' }).catch(() => {})
+    void sendMessage({ action: 'openPanel' })
     send.disabled = true
     note.readOnly = true
     status.textContent = '正在发送…'
     const data = { ...context, id, selectedText, userNote: note.value.trim() }
-    const reply = await chrome.runtime.sendMessage({ action: 'annotation', data }).catch(() => null)
+    const reply = await sendMessage({ action: 'annotation', data })
     if (reply?.ok) {
       if (popup === panel) removePopup()
       return
     }
-    status.textContent = '发送失败，请确认 CoRead 已启动后重试'
+    status.textContent = globalThis.chrome?.runtime?.id ? '发送失败，请确认 CoRead 已启动后重试' : reloadHint
     send.disabled = false
     note.readOnly = false
   })

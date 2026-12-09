@@ -2,6 +2,29 @@ const RECEIVER = 'http://127.0.0.1:7239'
 const READER_ORIGIN = 'https://weread.qq.com'
 const sidebarUrl = chrome.runtime.getURL('sidebar.html')
 let occasionalNotes
+let captureWrite = Promise.resolve()
+
+function captureKey(windowId) { return `characterReferences:${windowId}` }
+
+async function captures(windowId) {
+  const key = captureKey(windowId)
+  return (await chrome.storage.session.get(key))[key] || []
+}
+
+function updateCaptures(windowId, change) {
+  const update = captureWrite.then(async () => {
+    const current = await captures(windowId)
+    const entries = change(current)
+    if (entries !== current) await chrome.storage.session.set({ [captureKey(windowId)]: entries })
+    return { entries, changed: entries !== current }
+  })
+  captureWrite = update.catch(() => {})
+  return update
+}
+
+chrome.windows.onRemoved.addListener(windowId => {
+  captureWrite = captureWrite.then(() => chrome.storage.session.remove(captureKey(windowId))).catch(() => {})
+})
 
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(console.warn)
 
@@ -19,7 +42,7 @@ async function request(path, body) {
     options.body = JSON.stringify(body)
   }
   const response = await fetch(`${RECEIVER}${path}`, options)
-  if (!response.ok) throw new Error(`Receiver returned ${response.status}`)
+  if (!response.ok) throw Object.assign(new Error(`Receiver returned ${response.status}`), { status: response.status })
   return response.json()
 }
 
@@ -34,24 +57,48 @@ async function readingTab(windowId) {
   return bookId ? { tab, bookId } : null
 }
 
+function readingContext(reader) {
+  return reader && chrome.tabs.sendMessage(reader.tab.id, { action: 'readingContext' }).catch(() => null)
+}
+
 async function handleMessage(message, sender) {
   if (sender.url === sidebarUrl) {
     if (message.action === 'state') {
       const reader = await readingTab(message.windowId)
       const bookId = reader?.bookId || ''
+      const context = await readingContext(reader)
       const state = await request(`/state?bookId=${encodeURIComponent(bookId)}`)
-      return { ...state, bookId }
+      return { ...state, bookId, readerReady: Boolean(context) }
+    }
+    if (message.action === 'reloadReader') {
+      const reader = await readingTab(message.windowId)
+      if (reader) await chrome.tabs.reload(reader.tab.id)
+      return Boolean(reader)
     }
     if (message.action === 'settings') {
       const result = await request('/settings', { enabled: message.enabled })
       occasionalNotes = message.enabled
       return result
     }
+    if (message.action === 'characters') return request('/characters')
+    if (message.action === 'characterCaptures') return { entries: await captures(message.windowId) }
+    if (message.action === 'removeCharacterCaptures') {
+      return updateCaptures(message.windowId, entries => entries.filter(entry => !message.ids.includes(entry.id)))
+    }
+    if (message.action === 'character') return request(`/characters/${encodeURIComponent(message.id)}`)
+    if (message.action === 'saveCharacter') return request('/characters', message.profile)
+    if (message.action === 'useCharacter') return request('/characters/active', { id: message.id })
+    if (message.action === 'characterResult') return request(`/character-jobs/${encodeURIComponent(message.id)}`)
+    if (message.action === 'characterJob') {
+      const job = message.job
+      if (job.kind === 'memory' && ((await readingTab(message.windowId))?.bookId || '') !== job.bookId) return null
+      return request('/character-jobs', job)
+    }
     if (message.action === 'chat') {
       const reader = await readingTab(message.windowId)
       if ((reader?.bookId || '') !== message.bookId) return null
-      const context = reader && await chrome.tabs.sendMessage(reader.tab.id, { action: 'readingContext' }).catch(() => null)
-      return request('/chat', { ...context, bookId: reader?.bookId, id: message.id, content: message.content })
+      const context = await readingContext(reader)
+      return request('/chat', { ...context, bookId: reader?.bookId, id: message.id, content: message.content, characterId: message.characterId })
     }
     if (message.action === 'retry') {
       const reader = await readingTab(message.windowId)
@@ -64,6 +111,18 @@ async function handleMessage(message, sender) {
   const bookId = bookIdFromUrl(sender.url)
   if (!bookId || sender.frameId !== 0 || !sender.tab?.id) return null
   if (message.action === 'annotation') return request('/annotation', { ...message.data, bookId })
+  if (message.action === 'captureCharacterReference') {
+    const { selectedText, bookTitle, chapter, chapterUid } = message.data
+    const text = selectedText.trim().slice(0, 900)
+    if (!text) return null
+    const matches = entry => entry.bookId === bookId && entry.chapter === chapter && entry.text === text &&
+      (!entry.chapterUid || !chapterUid || entry.chapterUid === chapterUid)
+    const result = await updateCaptures(sender.tab.windowId, entries => {
+      if (entries.length >= 4 || entries.some(matches)) return entries
+      return [...entries, { id: crypto.randomUUID(), bookId, title: bookTitle.slice(0, 150), chapter, chapterUid, text }]
+    })
+    return { count: result.entries.length, limit: !result.changed && result.entries.length >= 4 && !result.entries.some(matches) }
+  }
   if (message.action === 'reading') {
     if (occasionalNotes === undefined) occasionalNotes = (await request('/settings')).enabled
     if (!occasionalNotes) return { ignored: true }
@@ -84,6 +143,6 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   }
   handleMessage(message, sender)
     .then(data => respond({ ok: Boolean(data), data }))
-    .catch(() => respond({ ok: false }))
+    .catch(error => respond({ ok: false, status: error.status }))
   return true
 })

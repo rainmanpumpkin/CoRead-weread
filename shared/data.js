@@ -17,20 +17,22 @@ export function writeJson(file, value) {
 }
 
 const jsonlCache = new Map()
+const emptyLog = Object.freeze([])
 
 export function readJsonl(file) {
   try {
-    const { size, mtimeMs } = fs.statSync(file)
+    const { size, mtimeMs, ctimeMs, ino } = fs.statSync(file)
     const cached = jsonlCache.get(file)
-    if (cached?.size === size && cached.mtimeMs === mtimeMs) return cached.rows
-    const rows = fs.readFileSync(file, 'utf8').split('\n').flatMap(line => {
-      if (!line) return []
-      try { return [JSON.parse(line)] } catch { return [] }
-    })
-    jsonlCache.set(file, { size, mtimeMs, rows })
+    if (cached?.size === size && cached.mtimeMs === mtimeMs && cached.ctimeMs === ctimeMs && cached.ino === ino) return cached.rows
+    const rows = []
+    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+      if (line) try { rows.push(JSON.parse(line)) } catch {}
+    }
+    jsonlCache.set(file, { size, mtimeMs, ctimeMs, ino, rows })
     return rows
   } catch {
-    return []
+    jsonlCache.delete(file)
+    return emptyLog
   }
 }
 
@@ -43,7 +45,8 @@ export function validBookId(id) {
 }
 
 export function baseBookId(id) {
-  return String(id || '').replace(/k[0-9a-f]{16,}$/i, '')
+  const value = String(id || '')
+  return value.replace(/(?:k[0-9a-f]{16,})+$/i, '') || value
 }
 
 export function chapterKey({ chapter, chapterUid }) {

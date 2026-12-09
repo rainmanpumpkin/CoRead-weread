@@ -35,7 +35,38 @@ test('attempt and delivery cooldowns, daily limit and passage deduplication are 
   assert.equal(eligiblePassage({ ...state, replies: [1_900_000, 920_000].map(age => ({ kind: 'note', timestamp: now - age })) }), null)
 })
 
+test('switching companions requires a newly shared passage and keeps the global note limits', () => {
+  const shared = { ...passage, characterId: 'second' }
+  const second = { ...state, activeId: 'second', switchedAt: now - 125_000 }
+  assert.equal(eligiblePassage(second), null)
+  assert.equal(eligiblePassage({ ...second, annotations: [shared] }), shared)
+  assert.equal(eligiblePassage({ ...second, annotations: [shared], switchedAt: now - 119_000 }), null)
+  assert.equal(eligiblePassage({ ...second, annotations: [shared], replies: [
+    { characterId: 'default', kind: 'note', timestamp: now - 899_999 },
+  ] }), null)
+})
+
 test('a skip or an unsuitable reply stays silent', () => {
   for (const reply of ['', ' SKIP. ', '跳过。', '你怎么看？', '一\n二', '长'.repeat(161)]) assert.equal(cleanNote(reply), '')
   assert.equal(cleanNote(' 它把安静写得有重量。 '), '它把安静写得有重量。')
+})
+
+test('note eligibility matches timing boundaries for any active companion', () => {
+  for (const activeId of ['default', 'one', 'two']) {
+    for (const quiet of [59_999, 60_000, 60_001]) {
+      for (const freshness of [5_999, 6_000, 6_001]) {
+        for (const cooldown of [899_999, 900_000, 900_001]) {
+          for (const shareAge of [1_799_999, 1_800_000, 1_800_001]) {
+            const entry = { ...passage, characterId: activeId, receivedAt: now - shareAge }
+            const result = eligiblePassage({ ...state, activeId, switchedAt: now - 2_000_000,
+              annotations: [entry], settings: { enabled: true, enabledAt: now - 2_000_000 },
+              reading: { ...reading, since: now - quiet, updatedAt: now - freshness },
+              replies: [{ kind: 'note', passageId: 'different', timestamp: now - cooldown }],
+            })
+            assert.equal(result, quiet >= 60_000 && freshness <= 6_000 && cooldown >= 900_000 && shareAge <= 1_800_000 ? entry : null)
+          }
+        }
+      }
+    }
+  }
 })

@@ -25,6 +25,11 @@
     header { border-bottom: 1px solid var(--line); }
     .header-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; }
     h1 { font-size: 15px; margin: 0; }
+    h1, #companion { min-width: 0; max-width: 100%; }
+    #companion { display: flex; align-items: center; gap: 7px; padding: 0 7px 0 0; }
+    #companion-name { overflow: hidden; text-overflow: ellipsis; }
+    .avatar { width: 26px; height: 26px; border-radius: 50%; object-fit: cover; background: var(--soft); }
+    .avatar[hidden] { display: none; }
     label { display: inline-flex; gap: 6px; align-items: center; min-height: 30px; white-space: nowrap; font-size: 13px; }
     input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
     .muted { color: var(--muted); font-size: 12px; margin: 0; overflow-wrap: anywhere; }
@@ -36,10 +41,12 @@
     article.note { background: transparent; border-style: dashed; }
     article p { margin: 0; white-space: pre-wrap; }
     article p + p { margin-top: 4px; }
+    .reply-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 8px; margin-bottom: 3px; }
+    .reply-meta button { margin: 0; padding: 0; min-height: 24px; font-size: 12px; }
     .empty { padding: 10px 0; color: var(--muted); }
     footer { border-top: 1px solid var(--line); }
-    form { display: flex; gap: 8px; align-items: end; }
-    textarea, button { font: inherit; }
+    #chat { display: flex; gap: 8px; align-items: end; }
+    input, select, textarea, button { font: inherit; }
     textarea {
       flex: 1; min-width: 0; min-height: 38px; max-height: 130px; resize: vertical;
       padding: 7px 8px; border: 1px solid var(--line); border-radius: 8px;
@@ -48,31 +55,175 @@
     button { flex-shrink: 0; min-height: 38px; padding: 0 10px; border: 0; border-radius: 8px;
       background: var(--accent); color: var(--surface); cursor: pointer; }
     article button { min-height: 32px; margin-top: 6px; }
+    button.quiet { background: var(--soft); color: var(--ink); white-space: nowrap; }
+    button.plain { background: transparent; color: var(--accent); white-space: nowrap; }
     button:disabled { cursor: default; opacity: .55; }
     :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     #feedback:not(:empty) { margin-bottom: 5px; }
+    dialog {
+      width: min(440px, calc(100% - 20px)); max-height: calc(100dvh - 20px);
+      padding: 0; border: 1px solid var(--line); border-radius: 12px;
+      background: var(--surface); color: var(--ink); overflow: hidden;
+    }
+    dialog::backdrop { background: #0006; }
+    .editor { display: flex; flex-direction: column; max-height: calc(100dvh - 22px); }
+    .editor h2 { font-size: 16px; margin: 0; }
+    .editor-body { overflow: auto; padding: 12px 14px; }
+    .editor fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+    .field { display: grid; gap: 4px; margin-bottom: 10px; min-width: 0; }
+    .field label { min-height: 0; }
+    .editor input:not([type="file"]), .editor select, .editor textarea {
+      width: 100%; min-width: 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px;
+      background: var(--paper); color: var(--ink);
+    }
+    .columns { display: grid; align-items: start; gap: 8px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .actions select { flex: 1 1 110px; width: auto; }
+    .editor details { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 8px; }
+    .editor summary { cursor: pointer; margin-bottom: 7px; }
+    #character-fields { margin-top: 12px; }
+    #design-section.new-design { border-top: 0; padding-top: 0; margin-top: 0; }
+    #design-section.new-design > summary { display: none; }
+    #design-section:not([open]) > summary { margin-bottom: 0; }
+    #design-suggestion:not([hidden]) { margin-top: 12px; padding: 9px 10px; background: var(--paper); border-radius: 8px; }
+    #design-suggestion .references { margin-bottom: 0; }
+    #capture-list { list-style: none; margin: 6px 0 10px; padding: 0; }
+    #capture-list li { display: flex; gap: 6px; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--line); padding: 4px 0; }
+    #capture-list strong { display: block; font-weight: 500; overflow-wrap: anywhere; }
+    #capture-list button { min-height: 30px; padding-inline: 6px; }
+    #design-materials { margin-top: 8px; }
+    .editor pre, .result { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; margin: 6px 0; }
+    .references { margin: 4px 0 8px; padding-inline-start: 20px; overflow-wrap: anywhere; }
+    .references a { color: var(--accent); }
+    #reference-options button { height: auto; padding: 2px 0; white-space: normal; text-align: start; }
+    .example { padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--line); }
+    .editor footer .muted:not(:empty) { margin-top: 5px; }
+    .file-input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+    .avatar-label { cursor: pointer; color: var(--accent); }
+    .file-input:focus-visible + .avatar-label { outline: 2px solid var(--accent); outline-offset: 2px; }
   </style>
 </head>
 <body>
   <header>
     <div class="header-row">
-      <h1>CoRead 共读</h1>
+      <h1><button type="button" id="companion" class="plain" aria-haspopup="dialog" aria-label="角色设定">
+        <img id="companion-avatar" class="avatar" alt="" hidden><span id="companion-name">共读搭子</span><span aria-hidden="true">⌄</span>
+      </button></h1>
       <label title="在当前章节停留一会儿后，偶尔就你分享的选段留一句话">
         <input type="checkbox" id="notes" disabled> 偶尔留言
       </label>
     </div>
     <p id="status" class="muted" role="status">正在连接…</p>
+    <button type="button" id="reload-reader" class="plain" hidden>刷新阅读页</button>
   </header>
   <main id="messages" aria-label="共读对话">
     <p class="empty">选一段想聊的话，点「共读」。也可以在这里直接说说你的感受。</p>
   </main>
   <footer>
     <p id="feedback" class="muted" role="status"></p>
-    <form>
+    <form id="chat">
       <textarea id="input" aria-label="你的想法" placeholder="说说你怎么想…" maxlength="4000" rows="1"></textarea>
       <button type="submit" id="send">发送</button>
     </form>
   </footer>
-  <script src="sidebar.js"></script>
+  <dialog id="characters" aria-labelledby="character-title">
+    <form id="character-form" class="editor">
+      <header class="header-row">
+        <h2 id="character-title">角色设定</h2>
+        <button type="button" id="close-characters" class="plain">关闭</button>
+      </header>
+      <div class="editor-body">
+        <div class="actions">
+          <select id="character-list" aria-label="编辑哪个角色" disabled></select>
+          <button type="button" id="new-character" class="quiet" disabled>新建</button>
+        </div>
+        <fieldset id="character-fields" disabled hidden>
+          <div class="field"><label for="character-name">名字</label><input id="character-name" maxlength="32" placeholder="真人、作品角色，或自创名字" required></div>
+          <details id="design-section">
+            <summary>生成角色</summary>
+            <div class="field"><label for="work-title">作品名</label><input id="work-title" maxlength="150" placeholder="如：红楼梦、哈迪斯"></div>
+            <div class="actions">
+              <button type="button" id="generate-character">生成草稿</button>
+              <button type="button" id="toggle-references" class="plain" aria-expanded="false" aria-controls="design-materials">添加参考</button>
+            </div>
+            <div id="design-materials" hidden>
+              <p class="muted">在微信读书选段后，点「共读 → 加入角色参考」。</p>
+              <ul id="capture-list"></ul>
+              <div class="field"><label for="design-brief">希望怎么聊</label><textarea id="design-brief" rows="2" maxlength="2400" placeholder="如：话不多，留心人说一半又改口。"></textarea></div>
+              <div class="field"><label for="reference">链接、摘录或灵感</label><textarea id="reference" rows="2" maxlength="4000" placeholder="如：Fandom 或 Character.AI 的公开链接"></textarea></div>
+            </div>
+            <div id="design-suggestion" hidden>
+              <pre id="design-draft" hidden></pre>
+              <p id="design-basis" class="muted"></p>
+              <details id="design-references" hidden>
+                <summary>参考来源</summary>
+                <p id="reference-excerpt" class="muted" hidden></p>
+                <ul id="reference-sources" class="references"></ul>
+              </details>
+              <div id="reference-choice-hint" hidden>
+                <p class="muted">选一个原型或版本。</p>
+                <ul id="reference-options" class="references"></ul>
+              </div>
+              <button type="button" id="inspiration-draft" class="plain" hidden>直接写灵感草稿</button>
+            </div>
+          </details>
+          <details id="tune-section">
+            <summary>微调</summary>
+          <div class="columns">
+            <div class="field"><label for="tone">默认语气</label><select id="tone" aria-describedby="tone-hint">
+              <option value="warm">温和随聊</option><option value="direct">直率有主见</option>
+              <option value="close">细读派</option><option value="custom">按角色设定</option>
+            </select><p id="tone-hint" class="muted" hidden>已按下方设定</p></div>
+            <div class="field"><label for="length">回复长短</label><select id="length">
+              <option value="short">一两句</option><option value="roomy">聊深一点</option>
+            </select></div>
+          </div>
+          <div class="field"><label for="traits">性格与说话方式</label>
+            <textarea id="traits" maxlength="900" rows="2" placeholder="像熟朋友，少安慰；不同意就指出哪句话；别总用问题收尾。"></textarea>
+          </div>
+          <div class="field">
+            <span>头像</span>
+            <div class="actions"><img id="draft-avatar" class="avatar" alt="头像预览" hidden>
+              <input type="file" id="avatar-file" class="file-input" accept="image/png,image/jpeg,image/webp,image/gif">
+              <label for="avatar-file" class="avatar-label">上传图片</label>
+              <button type="button" id="remove-avatar" class="plain" hidden>移除</button>
+            </div>
+          </div>
+          <details id="example-section">
+            <summary>示例对话 <span id="example-count" class="muted"></span></summary>
+            <p class="muted">写几句你希望搭子怎么接话，比如它读出了不同的意思时。</p>
+            <div id="example-list"></div><button type="button" id="add-example" class="quiet">添加示例</button>
+          </details>
+          <details id="memory-section">
+            <summary>角色记忆</summary>
+            <div class="field"><label for="backstory">虚构往事</label><textarea id="backstory" rows="2" maxlength="900" placeholder="什么经历塑造了这个角色？"></textarea></div>
+            <div class="field"><label for="reading-memory">共读记忆</label>
+              <textarea id="reading-memory" rows="2" maxlength="900" placeholder="和你读书时真正聊过的事。"></textarea>
+              <p class="muted">也可以在一条回复下点「提炼记忆」。</p>
+            </div>
+            <div id="memory-suggestion" hidden>
+              <div class="field"><label for="memory-draft">待确认的记忆</label><textarea id="memory-draft" rows="2" maxlength="900"></textarea></div>
+              <button type="button" id="add-memory" class="quiet">加入共读记忆</button>
+            </div>
+          </details>
+          </details>
+          <details id="preview-section">
+            <summary>试聊</summary>
+            <div class="field"><label for="preview-passage">试聊选段</label><textarea id="preview-passage" rows="2" maxlength="1800" placeholder="贴一段文字，听听这个角色会怎么读。"></textarea></div>
+            <button type="button" id="preview-character" class="quiet">试聊当前设定</button>
+            <p id="preview-result" class="result" aria-live="polite"></p>
+          </details>
+        </fieldset>
+      </div>
+      <footer>
+        <div class="actions">
+          <button type="submit" id="save-character" disabled>保存</button>
+          <button type="button" id="use-character" class="quiet" disabled>切换到此角色</button>
+        </div>
+        <p id="character-feedback" class="muted" role="status"></p>
+      </footer>
+    </form>
+  </dialog>
+  <script type="module" src="sidebar.js"></script>
 </body>
 </html>
