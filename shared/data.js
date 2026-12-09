@@ -12,7 +12,7 @@ export function readJson(file) {
 }
 
 export function writeJson(file, value) {
-  fs.writeFileSync(`${file}.tmp`, JSON.stringify(value))
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify(value), { mode: 0o600 })
   fs.renameSync(`${file}.tmp`, file)
 }
 
@@ -37,7 +37,7 @@ export function readJsonl(file) {
 }
 
 export function appendJsonl(file, value) {
-  fs.appendFileSync(file, JSON.stringify(value) + '\n')
+  fs.appendFileSync(file, JSON.stringify(value) + '\n', { mode: 0o600 })
 }
 
 export function validBookId(id) {

@@ -11,6 +11,10 @@ import {
   activeCharacter, characterFields, characterId, characterJobFile, characters, characterSummary,
   CHARACTERS_FILE, CHARACTER_JOBS, DEFAULT_CHARACTER, findCharacter, text,
 } from '../shared/characters.js'
+import { sweepStaleFiles } from '../shared/sweep.js'
+
+// Runtime data is private; keep new files and directories owner-only.
+process.umask(0o077)
 
 const PORT = Number(process.env.COREAD_PORT || 7239)
 const EXTENSION_ORIGIN = 'chrome-extension://gkndfnopaejfmdndamfeaomfekfmkhic'
@@ -21,8 +25,9 @@ const ANNOTATIONS = inbox('annotations.jsonl')
 const CHAT_INPUT = inbox('chat_input.jsonl')
 const CHAT_OUTPUT = inbox('chat_output.jsonl')
 
-fs.mkdirSync(inboxDir, { recursive: true })
-fs.mkdirSync(CHARACTER_JOBS, { recursive: true })
+fs.mkdirSync(inboxDir, { recursive: true, mode: 0o700 })
+fs.mkdirSync(CHARACTER_JOBS, { recursive: true, mode: 0o700 })
+try { sweepStaleFiles() } catch { /* maintenance must never block startup */ }
 
 function settings() {
   return readJson(SETTINGS) || { enabled: false, enabledAt: 0 }
