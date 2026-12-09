@@ -44,6 +44,9 @@ async function wereadCall(params) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(body),
+    // 密钥在 Authorization 头里，跟随重定向可能把它带到别的主机。
+    redirect: 'error',
+    signal: AbortSignal.timeout(20_000),
   })
   const data = await resp.json()
   if (data.upgrade_info) {
