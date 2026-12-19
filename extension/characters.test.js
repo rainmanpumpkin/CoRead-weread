@@ -219,3 +219,41 @@ test('committing an IME composition does not generate a draft from the character
   assert.equal(panel.get('traits').value, '先说动作，再落一句短判断')
   assert.ok(panel.calls.every(([action]) => action !== 'saveCharacter'))
 })
+
+test('the roster only opens on request, and renaming keeps editing separate from activation', async () => {
+  const another = { id: 'second', name: '页灯', revision: 1 }
+  const panel = editor((action, data) => {
+    if (action === 'characters') return { ...roster, profiles: [...roster.profiles, another] }
+    if (action === 'character' && data.id === another.id) return another
+    if (action === 'saveCharacter') return { ...data.profile, id: data.profile.id || 'new', revision: 2 }
+  })
+  panel.open()
+  await setImmediate()
+  const chooser = panel.get('choose-character'), list = panel.get('character-list')
+  const title = panel.get('character-title'), field = panel.get('character-name-field'), name = panel.get('character-name')
+  assert.equal(title.textContent, '搭子')
+  assert.equal(list.hidden, true)
+  assert.equal(field.hidden, true)
+  chooser.click()
+  assert.equal(chooser.getAttribute('aria-expanded'), 'true')
+  await list.children[1].firstElementChild.click()
+  assert.equal(list.hidden, true)
+  assert.equal(title.textContent, '页灯')
+  assert.equal(panel.document.activeElement, chooser)
+  panel.get('rename-character').click()
+  assert.equal(title.textContent, '重命名角色')
+  assert.equal(field.hidden, false)
+  assert.equal(panel.document.activeElement, name)
+  name.value = '新页灯'
+  panel.get('character-form').input(event())
+  await panel.get('character-form').submit(event())
+  assert.equal(field.hidden, true)
+  assert.equal(title.textContent, '新页灯')
+  panel.get('new-character').click()
+  assert.equal(field.hidden, false)
+  name.value = '只填名字'
+  panel.get('character-form').input(event())
+  await panel.get('character-form').submit(event())
+  assert.equal(title.textContent, '只填名字')
+  assert.deepEqual(panel.calls.filter(([action]) => ['characterJob', 'useCharacter'].includes(action)), [])
+})

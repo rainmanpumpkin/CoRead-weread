@@ -26,6 +26,11 @@ export function characterEditor(request, onUse, windowId) {
   const dialog = get('characters')
   const form = get('character-form')
   const list = get('character-list')
+  const chooser = get('choose-character')
+  const title = get('character-title')
+  const nameInput = get('character-name')
+  const nameField = get('character-name-field')
+  const rename = get('rename-character')
   const fields = get('character-fields')
   const add = get('new-character')
   const save = get('save-character')
@@ -49,6 +54,7 @@ export function characterEditor(request, onUse, windowId) {
   let session
   let busy = false
   let saving = false
+  let renaming = false
   let returnFocus
 
   function restoreFocus() {
@@ -78,7 +84,11 @@ export function characterEditor(request, onUse, windowId) {
     const hasWrittenVoice = Boolean(get('traits').value.trim())
     get('tone').disabled = hasWrittenVoice
     get('tone-hint').hidden = !hasWrittenVoice
-    list.disabled = add.disabled = busy || !roster
+    chooser.disabled = add.disabled = busy || !roster
+    for (const item of list.children) item.firstElementChild.disabled = busy
+    title.textContent = !profile ? '角色设定' : !profile.id ? '新角色' : renaming ? '重命名角色' : profile.name
+    nameField.hidden = !profile || Boolean(profile.id && !renaming)
+    rename.hidden = !profile?.id || renaming
     save.disabled = busy || !dirty() || !get('character-name').value.trim()
     use.hidden = !profile?.id
     use.disabled = busy || !profile?.id || profile.id === roster?.activeId || dirty()
@@ -130,6 +140,8 @@ export function characterEditor(request, onUse, windowId) {
 
   function loadFields(value) {
     profile = value
+    renaming = false
+    showChooser(false)
     creationId = value.id ? undefined : crypto.randomUUID()
     get('character-name').value = value.name || ''
     get('tone').value = value.tone || 'warm'
@@ -154,10 +166,22 @@ export function characterEditor(request, onUse, windowId) {
   }
 
   function populateList() {
-    const options = roster.profiles.map(item => new Option(item.name + (item.id === roster.activeId ? ' · 共读中' : ''), item.id))
-    if (!profile?.id) options.push(new Option('新角色', ''))
-    list.replaceChildren(...options)
-    list.value = profile?.id || ''
+    list.replaceChildren(...roster.profiles.map(item => {
+      const row = document.createElement('li')
+      const option = document.createElement('button')
+      option.type = 'button'
+      option.className = 'plain'
+      option.textContent = item.name + (item.id === roster.activeId ? ' · 共读中' : '')
+      if (item.id === profile?.id) option.setAttribute('aria-current', 'true')
+      option.addEventListener('click', () => selectCharacter(item.id))
+      row.append(option)
+      return row
+    }))
+  }
+
+  function showChooser(open) {
+    list.hidden = !open
+    chooser.setAttribute('aria-expanded', String(open))
   }
 
   async function run(label, task, failure, write = false) {
@@ -208,6 +232,7 @@ export function characterEditor(request, onUse, windowId) {
     returnFocus = document.activeElement
     session = new AbortController()
     roster = profile = null
+    showChooser(false)
     list.replaceChildren()
     get('preview-passage').value = ''
     dialog.showModal()
@@ -252,17 +277,29 @@ export function characterEditor(request, onUse, windowId) {
     restoreFocus()
   })
   form.addEventListener('input', updateControls)
-  list.addEventListener('change', () => {
-    const id = list.value
-    list.value = profile?.id || ''
-    if (!id || !discard()) return
-    run('正在读取角色…', async current => {
+  chooser.addEventListener('click', () => showChooser(list.hidden))
+  rename.addEventListener('click', () => {
+    renaming = true
+    updateControls()
+    nameInput.focus()
+  })
+  async function selectCharacter(id) {
+    if (busy) return
+    if (id === profile?.id) {
+      showChooser(false)
+      chooser.focus()
+      return
+    }
+    if (!discard()) return
+    const currentSession = session
+    await run('正在读取角色…', async current => {
       const selected = await request('character', { id })
       if (!current()) return
       loadFields(selected)
       notice.textContent = ''
     }, '未能打开角色，请重试。')
-  })
+    if (session === currentSession && dialog.open && list.hidden) chooser.focus()
+  }
   add.addEventListener('click', () => {
     if (!discard()) return
     loadFields({})
@@ -282,19 +319,23 @@ export function characterEditor(request, onUse, windowId) {
     return false
   }
 
-  form.addEventListener('submit', event => {
+  form.addEventListener('submit', async event => {
     event.preventDefault()
     if (busy || save.disabled) return
     const value = readProfile()
     if (!value.name) { notice.textContent = '请给角色取个名字。'; return }
     if (!completeExamples(value)) return
-    run('正在保存…', async () => {
+    const changedName = !nameField.hidden
+    const currentSession = session
+    await run('正在保存…', async () => {
       const saved = await request('saveCharacter', { profile: value })
       const summary = { id: saved.id, name: saved.name, revision: saved.revision }
       const index = roster.profiles.findIndex(item => item.id === saved.id)
       if (index === -1) roster.profiles.push(summary)
       else roster.profiles[index] = summary
       profile = saved
+      nameInput.value = saved.name
+      renaming = false
       creationId = undefined
       baseline = JSON.stringify(readProfile())
       populateList()
@@ -307,6 +348,7 @@ export function characterEditor(request, onUse, windowId) {
       if (saved.id === roster.activeId) onUse(saved)
       notice.textContent = '已保存。'
     }, '未能保存，改动仍在这里。请重试。', true)
+    if (changedName && session === currentSession && dialog.open && !rename.hidden) rename.focus()
   })
   use.addEventListener('click', () => {
     run('正在切换…', async () => {
@@ -473,6 +515,7 @@ export function characterEditor(request, onUse, windowId) {
   get('inspiration-draft').addEventListener('click', () => generate('', true))
   for (const field of [work, get('character-name'), reference]) field.addEventListener('input', () => { resolvedSource = '' })
   for (const field of [work, get('character-name')]) field.addEventListener('keydown', event => {
+    if (field === nameInput && renaming) return
     if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || !design.open) return
     event.preventDefault()
     generate()

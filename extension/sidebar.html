@@ -16,6 +16,7 @@
       --soft: light-dark(#e4efe8, #293c33);
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     .visually-hidden {
       position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
       overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
@@ -93,7 +94,11 @@
     }
     .columns { display: grid; align-items: start; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
     .actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-    .actions select { flex: 1 1 110px; width: auto; }
+    #character-title { overflow-wrap: anywhere; }
+    #character-list { list-style: none; padding: 4px; margin: 4px 0 0; max-height: 180px; overflow: auto; }
+    #character-list button { width: 100%; text-align: start; white-space: normal; overflow-wrap: anywhere; }
+    #character-list button[aria-current="true"] { background: var(--soft); }
+    #rename-character { margin: -4px 0 4px; }
     .editor details { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 8px; }
     .editor summary { cursor: pointer; margin-bottom: 7px; }
     #character-fields { margin-top: 12px; }
@@ -162,12 +167,14 @@
       </header>
       <div class="editor-body">
         <div class="actions">
-          <select id="character-list" aria-label="选择角色" disabled></select>
+          <button type="button" id="choose-character" class="quiet" aria-expanded="false" aria-controls="character-list" disabled>切换角色</button>
           <button type="button" id="new-character" class="quiet" aria-label="新建角色" disabled>新建</button>
         </div>
+        <ul id="character-list" aria-label="选择要编辑的角色" hidden></ul>
         <fieldset id="character-fields" disabled hidden>
           <legend class="visually-hidden">角色信息</legend>
-          <div class="field"><label for="character-name">名字</label><input id="character-name" maxlength="32" placeholder="真人、作品角色，或自创名字" required></div>
+          <button type="button" id="rename-character" class="plain" aria-controls="character-name-field" hidden>重命名</button>
+          <div id="character-name-field" class="field" hidden><label for="character-name">名字</label><input id="character-name" maxlength="32" placeholder="真人、作品角色，或自创名字" required></div>
           <details id="design-section">
             <summary>生成角色</summary>
             <div class="field"><label for="work-title">作品名</label><input id="work-title" maxlength="150" placeholder="如：红楼梦、哈迪斯"></div>
