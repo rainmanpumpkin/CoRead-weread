@@ -13,6 +13,9 @@ import {
 } from '../shared/characters.js'
 import { sweepStaleFiles } from '../shared/sweep.js'
 import { readerHistory } from './history.js'
+import { createModelClient, ModelConfigError, PROVIDERS } from '../agent/model-client.js'
+import { approveRoute, approvedRoute, modelSettingsView, prepareModelSettings, saveModelSettings } from '../agent/model-settings.js'
+import { modelDiagnostic, probeModel } from '../agent/scripts/check-api.js'
 
 // Runtime data is private; keep new files and directories owner-only.
 process.umask(0o077)
@@ -98,9 +101,21 @@ function settings() {
   return readJson(SETTINGS) || { enabled: false, enabledAt: 0 }
 }
 
-function agentStatus() {
+function freshAgent() {
   const status = readJson(STATUS)
-  if (Date.now() - (status?.updatedAt || 0) > AGENT_TIMEOUT_MS) return 'offline'
+  return Date.now() - (status?.updatedAt || 0) <= AGENT_TIMEOUT_MS ? status : null
+}
+
+function activeModel(status = freshAgent()) {
+  const model = status?.model
+  if (!model) return { state: status ? 'legacy' : 'offline' }
+  if (!model.route) return model
+  return { ...model, state: approvedRoute() === model.route.id ? 'ready' : 'approval' }
+}
+
+function connectionStatus(status, model) {
+  if (!status) return 'offline'
+  if (model.state === 'approval' || model.state === 'unconfigured') return model.state
   return status.busy ? 'working' : 'ready'
 }
 
@@ -251,12 +266,20 @@ const server = http.createServer(async (req, res) => {
     const bookId = baseBookId(searchParams.get('bookId'))
     const character = characterSummary(activeCharacter(characters()))
     try {
-      return json(res, 200, { agent: agentStatus(), enabled: settings().enabled, character,
+      const status = freshAgent()
+      const model = activeModel(status)
+      return json(res, 200, { agent: connectionStatus(status, model), enabled: settings().enabled, character,
+        model,
         ...stateHistory(bookId, searchParams.get('historyRevision')) })
     } catch (error) {
       console.error('[storage]', error.code || 'Could not read history')
       return json(res, 500, { error: 'Could not read history' })
     }
+  }
+  if (req.method === 'GET' && req.url === '/model-settings') {
+    try { return json(res, 200, { ...modelSettingsView(), active: activeModel(),
+      providers: Object.entries(PROVIDERS).map(([id, { label }]) => ({ id, label })) }) }
+    catch { return json(res, 500, { error: 'Could not read model settings' }) }
   }
   if (req.method === 'GET' && req.url === '/settings') return json(res, 200, { enabled: settings().enabled })
   if (req.method === 'GET' && req.url === '/characters') {
@@ -284,6 +307,34 @@ const server = http.createServer(async (req, res) => {
   try {
     const now = Date.now()
     switch (req.url) {
+      case '/model-settings':
+      case '/model-settings/test': {
+        let prepared
+        try { prepared = prepareModelSettings(data) }
+        catch (error) {
+          if (!(error instanceof ModelConfigError)) return json(res, 500, { error: 'Could not read model settings' })
+          return json(res, 200, { error: '请检查接口地址、接口路径、模型名称和 API 密钥。新云端地址必须使用 HTTPS。' })
+        }
+        if (prepared.conflict) return json(res, 409, { error: 'Model settings changed' })
+        if (prepared.replaceKey) return json(res, 200, { error: '接口已改变，请重新输入该接口的密钥；无需密钥的本地接口可选择清除密钥。' })
+        if (req.url === '/model-settings') {
+          try { return json(res, 200, { ...saveModelSettings(prepared.env), active: activeModel() }) }
+          catch { return json(res, 500, { error: 'Could not save model settings' }) }
+        }
+        try {
+          await probeModel(createModelClient(prepared.env, { timeoutMs: 9_000, retries: 0 }))
+          return json(res, 200, { tested: true })
+        } catch (error) { return json(res, 200, { error: modelDiagnostic(error) }) }
+      }
+      case '/model-settings/approve': {
+        const status = activeModel()
+        const saved = modelSettingsView()
+        if (!status.route || status.route.id !== data.route || status.revision !== saved.revision || data.revision !== saved.revision) {
+          return json(res, 409, { error: 'Model route changed' })
+        }
+        approveRoute(status.route.id)
+        return json(res, 200, { active: activeModel() })
+      }
       case '/annotation': {
         const context = bookContext(data)
         const selectedText = text(data.selectedText, 4_000)
@@ -338,7 +389,7 @@ const server = http.createServer(async (req, res) => {
         break
       }
       case '/character-jobs': {
-        if (agentStatus() === 'offline') return json(res, 503, { error: 'Agent unavailable' })
+        if (!['ready', 'legacy'].includes(activeModel().state)) return json(res, 503, { error: 'Agent unavailable' })
         const id = enqueueCharacterJob(data, now)
         return id ? json(res, 202, { id }) : json(res, 400, { error: 'Invalid character request' })
       }

@@ -14,7 +14,8 @@ import {
 import { characterVoice, directQuestion, MEMORY_PROMPT, readingReply, READING_REPLY_PROMPT, spokenReply } from './character-prompts.js'
 import { designCharacter } from './character-design.js'
 import { recall } from './scripts/recall.js'
-import { createModelClient } from './model-client.js'
+import { createModelClient, ModelConfigError, resolveConfig } from './model-client.js'
+import { approvedRoute, effectiveModelEnv, inheritLegacyRoute, modelRoute, savedModelSettings } from './model-settings.js'
 import { errorSummary, replyLog } from './logging.js'
 import { referenceNotes } from './memory-notes.js'
 import { shareBefore, threadKey } from './threads.js'
@@ -54,13 +55,29 @@ const sharesByThread = indexLog(annotationsFile, (threads, row) => {
 })
 
 let client
+let route
+let modelRevision = null
 let store
 try {
   store = await configuredConversationStore()
-  client = createModelClient(process.env)
+  const saved = savedModelSettings()
+  modelRevision = saved?.revision ?? null
+  const env = effectiveModelEnv(saved)
+  try {
+    route = modelRoute(resolveConfig(env))
+    client = createModelClient(env)
+  } catch (error) {
+    if (!(error instanceof ModelConfigError)) throw error
+    console.error('模型 API 尚未配置。请在 CoRead 侧栏的「连接设置 → 模型 API」配置，或检查 agent/.env。')
+  }
 } catch (error) {
   console.error(error.code || error.message)
   process.exit(1)
+}
+
+function modelState() {
+  if (!client) return 'unconfigured'
+  return approvedRoute() === route.id ? 'ready' : 'approval'
 }
 
 function readText(file) {
@@ -97,6 +114,7 @@ async function respondAsCharacter(profile, messages, options = {}) {
 }
 
 async function callModel(messages, { instruction = systemInstruction(), maxTokens = 900, temperature, json = false, signal = AbortSignal.timeout(45_000) } = {}) {
+  if (modelState() !== 'ready') throw new Error('Model route has not been approved')
   return client.chat({ messages, instruction, maxTokens, temperature, json, signal })
 }
 
@@ -252,6 +270,7 @@ function directInput() {
 
 async function main() {
   fs.mkdirSync(CHARACTER_JOBS, { recursive: true, mode: 0o700 })
+  if (route && modelRevision === null) inheritLegacyRoute(route.id)
   try { sweepStaleFiles() } catch { /* maintenance must never block startup */ }
   const rl = directInput()
   let busy = false
@@ -261,7 +280,7 @@ async function main() {
   let lastIdleCheck = -Infinity
 
   function heartbeat() {
-    writeJson(statusFile, { busy, updatedAt: Date.now() })
+    writeJson(statusFile, { busy, updatedAt: Date.now(), model: { state: modelState(), revision: modelRevision, route } })
   }
 
   function noteStillFits(original) {
@@ -298,6 +317,11 @@ async function main() {
   }
 
   async function tick() {
+    if (modelState() !== 'ready') {
+      activeJob?.abort()
+      activeNote?.controller.abort()
+      return
+    }
     const request = nextRequest()
     if (activeJob && request) activeJob.abort()
     const now = Date.now()

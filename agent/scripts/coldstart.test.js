@@ -21,7 +21,9 @@ async function fixture(t, gateway, modelFailure = false) {
   const dir = await mkdtemp(path.join(tmpdir(), 'coread-coldstart-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
   await mkdir(path.join(dir, 'agent', 'scripts'), { recursive: true })
-  for (const file of ['agent/model-client.js', 'agent/package.json', 'agent/scripts/check-api.js', 'agent/scripts/coldstart.js']) {
+  await mkdir(path.join(dir, 'shared'))
+  for (const file of ['agent/model-client.js', 'agent/model-settings.js', 'agent/package.json', 'agent/scripts/check-api.js',
+    'agent/scripts/coldstart.js', 'shared/data.js']) {
     await copyFile(file, path.join(dir, file))
   }
   const gatewayCalls = []

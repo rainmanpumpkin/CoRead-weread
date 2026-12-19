@@ -5,7 +5,7 @@ import { dataDir, loadSqliteStore } from '../../shared/data.js'
 
 const logNames = { annotation: 'annotations.jsonl', chat: 'chat_input.jsonl', reply: 'chat_output.jsonl' }
 const cursorNames = { annotation: '.agent_cursor', chat: '.chat_input_cursor' }
-const configNames = ['.auth-token', 'characters.json', 'settings.json', 'last-note-attempt.json']
+const configNames = ['.auth-token', 'characters.json', 'settings.json', 'last-note-attempt.json', 'model-settings.json', 'model-route.json']
 const jobName = /^[a-f\d-]{36}\.json$/
 
 function stat(file) {

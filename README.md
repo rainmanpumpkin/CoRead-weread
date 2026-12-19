@@ -12,17 +12,17 @@ cd CoRead-weread
 node receiver/index.js
 ```
 
-另开一个终端，从项目目录启动共读助手：
+1. 打开 `chrome://extensions/`，开启「开发者模式」并「加载已解压的扩展程序」，选择本项目的 `extension/` 目录。如果在升级旧版，重新加载扩展后也要刷新阅读页。
+2. 从 Chrome 工具栏打开 CoRead 侧栏。在「连接设置 → 接收端配对」点「选择文件」，选中接收端生成的 `receiver/inbox/.auth-token`。自定义 `COREAD_DATA_DIR` 时，令牌在该目录的 `inbox/.auth-token`。如果接收端通过 `COREAD_AUTH_TOKEN` 启动，请粘贴该变量的值。令牌保存在当前 Chrome 个人资料中。
+3. 打开「连接设置 → 模型 API」，选择服务商，填写 API 密钥。接口地址和模型名称可留空使用服务商默认值，也可自行填写。点击「测试连接」确认接口能返回测试文本，再点「保存」。本地无密钥接口可保持「不使用密钥」。
+4. 另开终端，从项目目录运行 `cd agent`，再运行 `npm start`。如果助手已经在运行，先停止再重启。首次通过侧栏配置或更换接口后，在「模型 API」中核对地址，点「确认使用此接口」。确认后助手才会向该接口处理等待中的共读请求。
+5. 打开 [微信读书网页版](https://weread.qq.com/) 并进入一本书。在正文选段，点「共读」并发送；也可以在侧栏发消息。发送失败时草稿会留在输入框；发送成功但模型未回复时，可用消息旁的「重试」。
 
-```bash
-cd agent
-cp .env.example .env   # 已有 .env 时跳过
-# 编辑 .env：填入 COREAD_API_KEY，按需选择 COREAD_PROVIDER
-npm run check-api      # 先确认接口、密钥和模型名可用
-npm start
-```
+已有 `agent/.env` 的安装可继续使用该文件启动。侧栏保存后，通用模型设置以数据目录下的 `inbox/model-settings.json` 为准；其中的密钥只存在本机的私有文件中，不会回填到侧栏或写入 Chrome 存储。`agent/.env` 不会被修改。首次升级会沿用原助手启动时已配置的接口；之后如更换接口则需要确认。通过终端启动时，如有自定义 `COREAD_DATA_DIR`，两个进程请使用同一个绝对路径。
 
-`COREAD_PROVIDER` 可省略，程序会根据 `COREAD_API_BASE` 自动判断。常见配置：
+### 服务商配置参考
+
+这些 `COREAD_*` 名称也可直接写入 `agent/.env`（模板为 `agent/.env.example`）。`COREAD_PROVIDER` 可省略，程序会根据 `COREAD_API_BASE` 自动判断：
 
 | 服务商 | 配置 |
 | --- | --- |
@@ -49,12 +49,7 @@ npm start
 
 `claude`、`hy4`、`kimi`、`dashscope`、`glm`、`volcengine`、`ernie`、`grok` 等别名会自动映射到对应预设。火山方舟的模型名通常是控制台里的接入点 ID。Gemini 原生预设使用 `generateContent`；如需使用 OpenAI 兼容接口，请选表中的兼容地址。MiniMax 预设使用 `https://api.minimax.cn/v1` 和 `/text/chatcompletion_v2`；已有账号可通过 `COREAD_API_BASE` 保留原来的区域地址。可通过 `COREAD_MODEL` 指定账号可用的模型。本地地址可以省略密钥；云端服务必须填写。其他 OpenAI 兼容服务可以用 `COREAD_PROVIDER=custom`、`COREAD_API_BASE` 和 `COREAD_MODEL` 配置，接口路径不是 `/chat/completions` 时可用 `COREAD_API_PATH` 覆盖。
 
-`npm run check-api` 只发送固定的连通性测试，不发送阅读记录或角色设定。成功表示已收到可显示的测试文本；可再用一段测试文字确认侧栏能收到回复。命令显示耗时和故障提示，不打印密钥、接口地址、模型名或服务商响应。若要排查共读回复，可设置 `COREAD_DEBUG=1`；此时助手会在终端打印回复正文，分享终端日志前请先检查其中的阅读信息。
-
-1. 打开 `chrome://extensions/`，开启「开发者模式」并「加载已解压的扩展程序」，选择本项目的 `extension/` 目录。如果在升级旧版，重新加载扩展后也要刷新阅读页；侧栏顶部出现「刷新阅读页」时，点它也可以。
-2. 首次连接需要配对：在侧栏打开「连接设置 → 选择文件」，选中接收端生成的 `receiver/inbox/.auth-token`。如果设置了 `COREAD_DATA_DIR`，令牌文件在该目录的 `inbox/.auth-token`。令牌会保存在当前 Chrome 个人资料中，重启后不用重新填写。要更换令牌，先停止接收端，再删除该文件并重启，最后重新配对。如果接收端设置了 `COREAD_AUTH_TOKEN`，请粘贴该变量的值；它优先于令牌文件。
-3. 打开 [微信读书网页版](https://weread.qq.com/) 并进入一本书。从 Chrome 工具栏打开 **CoRead** 侧栏。
-4. 在正文里选段，选择「共读」并发送；也可以在侧栏发消息。发送失败时草稿会留在输入框；发送成功但模型未回复时，可用消息旁的「重试」。
+侧栏「测试连接」与 `npm run check-api` 只发送固定的连通性测试，不发送阅读记录或角色设定。命令显示耗时和故障提示，不打印密钥、接口地址、模型名或服务商响应。若要排查共读回复，可设置 `COREAD_DEBUG=1`；此时助手会在终端打印回复正文，分享终端日志前请先检查其中的阅读信息。要更换配对令牌，请停止接收端，移走令牌文件，重启后重新配对。
 
 ## 角色设定
 
@@ -65,7 +60,7 @@ npm start
 - **微调与试聊**：可写「像熟朋友，少安慰；不同意就指出哪句话；别总用问题收尾」。填写「性格与说话方式」后按这段设定接话；留空才用默认语气。用同一段文字比较几种口吻，未保存的改动也可以试聊。试聊若是一句直接问搭子的话，会按口吻正面回答；试聊不进入读书对话。
 - **角色记忆**：虚构往事塑造角色的视角；共读记忆记录和你聊过的事。可以直接编辑，也可以从一条回复点「提炼记忆」，确认后加入和保存。退出时不会自动改写阅读画像或口吻；旧画像和口吻仍可供未自定义的默认搭子使用。
 
-保存后可以切换搭子。旧回复仍显示当时的名字；每个角色只延续自己在当前章节的对话。偶尔留言也会用当前角色的口吻；切换搭子后要先分享新选段。
+保存后的角色以名字为标题。点「重命名」可修改名字；点「切换角色」可打开另一位角色的设定，点「切换到此角色」才会更换共读搭子。旧回复仍显示当时的名字；每个角色只延续自己在当前章节的对话。偶尔留言也会用当前角色的口吻；切换搭子后要先分享新选段。
 
 ## 偶尔留言
 
@@ -87,6 +82,6 @@ npm start
 
 1. 停止接收端和共读助手。在项目根目录运行 `node receiver/scripts/storage.js import`。原 JSONL 不会改动。若使用自定义数据目录，在导入、导出及两个进程中都将 `COREAD_DATA_DIR` 设为**同一个绝对路径**。
 2. 将 `COREAD_STORAGE=sqlite` 同时用于 `node receiver/index.js` 和 `cd agent && npm start`。扩展和配对令牌继续使用原有设置。切换后不要在该目录运行旧版进程。
-3. 若需退回 JSONL，先停止两个进程，再运行 `node receiver/scripts/storage.js export-legacy /绝对路径/新目录`。目标目录必须尚不存在。导出包含切换后新增的对话、摘记、队列位置、角色和配对文件，请将它作为私人备份保管。通过环境变量设置的令牌、`agent/.env` 和旧阅读画像不在导出范围内；如果同时切换代码目录，请在新目录单独保留所需配置和画像。去掉 `COREAD_STORAGE=sqlite`，让两个进程的 `COREAD_DATA_DIR` 都指向新目录后启动。
+3. 若需退回 JSONL，先停止两个进程，再运行 `node receiver/scripts/storage.js export-legacy /绝对路径/新目录`。目标目录必须尚不存在。导出包含切换后新增的对话、摘记、队列位置、角色、配对文件及侧栏保存的模型设置（含密钥），请将它作为私人备份保管。通过环境变量设置的令牌、`agent/.env` 和旧阅读画像不在导出范围内；如果同时切换代码目录，请在新目录单独保留所需配置和画像。去掉 `COREAD_STORAGE=sqlite`，让两个进程的 `COREAD_DATA_DIR` 都指向新目录后启动。早期版本只识别 `agent/.env` 或环境变量中的模型设置。
 
 基于 [lexielin99-code/CoRead-weread](https://github.com/lexielin99-code/CoRead-weread)。上游 README 标注 MIT；完整许可证及版权声明待确认。

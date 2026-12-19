@@ -35,11 +35,11 @@ function bookIdFromUrl(url) {
   return new URL(url).pathname.match(/^\/web\/reader\/([a-z\d_-]+)\/?$/i)?.[1] || ''
 }
 
-async function request(path, body) {
+async function request(path, body, timeout = 3_000) {
   const { authToken } = await chrome.storage.local.get('authToken')
   const headers = { 'X-CoRead-Client': 'extension' }
   if (authToken) headers['X-CoRead-Token'] = authToken
-  const options = { headers, signal: AbortSignal.timeout(3_000), credentials: 'omit', redirect: 'error' }
+  const options = { headers, signal: AbortSignal.timeout(timeout), credentials: 'omit', redirect: 'error' }
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json'
     options.method = 'POST'
@@ -93,6 +93,10 @@ async function handleMessage(message, sender) {
       settingsWrite = write.catch(() => {})
       return write
     }
+    if (message.action === 'modelSettings') return request('/model-settings')
+    if (message.action === 'saveModelSettings') return request('/model-settings', message.settings)
+    if (message.action === 'testModelSettings') return request('/model-settings/test', message.settings, 12_000)
+    if (message.action === 'approveModelRoute') return request('/model-settings/approve', message.approval)
     if (message.action === 'characters') return request('/characters')
     if (message.action === 'characterCaptures') return { entries: await captures(message.windowId) }
     if (message.action === 'removeCharacterCaptures') {

@@ -67,7 +67,7 @@
     :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     #reload-reader { margin-top: 4px; }
     .pairing { margin-top: 6px; }
-    .pairing summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+    .pairing summary { cursor: pointer; color: var(--accent); font-size: 13px; width: fit-content; }
     .pairing form { display: flex; gap: 6px; margin-top: 6px; }
     .pairing input {
       flex: 1; min-width: 0; padding: 6px 8px; border: 1px solid var(--line);
@@ -75,6 +75,10 @@
     }
     .pairing button { min-height: 32px; }
     .pairing code { overflow-wrap: anywhere; }
+    .pairing h2 { font-size: 13px; margin: 8px 0 0; }
+    #model-api-fields { margin-top: 12px; }
+    #model-api-status { margin-bottom: 8px; }
+    #model-key-wrap { margin-top: 6px; }
     #feedback:not(:empty) { margin-bottom: 5px; }
     dialog {
       width: min(440px, calc(100% - 20px)); max-height: calc(100dvh - 20px);
@@ -136,8 +140,10 @@
     </div>
     <p id="status" class="muted" role="status" aria-atomic="true">正在连接…</p>
     <button type="button" id="reload-reader" class="plain" title="刷新微信读书页面后重试选段" hidden>刷新阅读页</button>
-    <details id="pairing" class="pairing" hidden>
+    <details id="pairing" class="pairing">
       <summary>连接设置</summary>
+      <button type="button" id="open-model-api" class="plain" aria-haspopup="dialog" aria-controls="model-api">模型 API</button>
+      <h2>接收端配对</h2>
       <form id="pairing-form">
         <label class="visually-hidden" for="pairing-token">配对令牌</label>
         <input id="pairing-token" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴配对令牌">
@@ -159,6 +165,41 @@
       <button type="submit" id="send">发送</button>
     </form>
   </footer>
+  <dialog id="model-api" aria-labelledby="model-api-title">
+    <form id="model-api-form" class="editor" autocomplete="off">
+      <header class="header-row">
+        <h2 id="model-api-title">模型 API</h2>
+        <button type="button" id="close-model-api" class="plain" autofocus>关闭</button>
+      </header>
+      <div class="editor-body">
+        <p id="model-api-status" class="muted" role="status" aria-atomic="true"></p>
+        <button type="button" id="approve-model-api" class="quiet" hidden>确认使用此接口</button>
+        <button type="button" id="reload-model-api" class="quiet" hidden>重新读取设置</button>
+        <fieldset id="model-api-fields" disabled hidden>
+          <legend class="visually-hidden">模型连接参数</legend>
+          <div class="field"><label for="model-provider">服务商</label><select id="model-provider"></select></div>
+          <div class="field"><label for="model-base">接口地址</label><input id="model-base" type="text" inputmode="url" spellcheck="false" placeholder="留空使用服务商默认地址" maxlength="4096"></div>
+          <div class="field"><label for="model-name">模型名称</label><input id="model-name" spellcheck="false" placeholder="留空使用服务商默认模型" maxlength="4096"></div>
+          <div class="field"><label for="model-key-mode">API 密钥</label><select id="model-key-mode">
+            <option value="keep">保持不变</option><option value="replace">输入新密钥</option><option value="clear">清除密钥</option>
+          </select></div>
+          <div id="model-key-wrap" class="field" hidden><label for="model-key">新密钥</label><input type="password" id="model-key" autocomplete="new-password" spellcheck="false" maxlength="4096"></div>
+          <details>
+            <summary>高级设置</summary>
+            <div class="field"><label for="model-path">接口路径（选填）</label><input id="model-path" spellcheck="false" placeholder="例如 /chat/completions" maxlength="4096"></div>
+          </details>
+          <p class="muted">测试只发送一条固定消息。保存后需重启共读助手。</p>
+        </fieldset>
+      </div>
+      <footer>
+        <div class="actions">
+          <button type="button" id="test-model-api" class="quiet" disabled>测试连接</button>
+          <button type="submit" id="save-model-api" disabled>保存</button>
+        </div>
+        <p id="model-api-feedback" class="muted" role="status" aria-atomic="true"></p>
+      </footer>
+    </form>
+  </dialog>
   <dialog id="characters" aria-labelledby="character-title">
     <form id="character-form" class="editor">
       <header class="header-row">

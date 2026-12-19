@@ -12,6 +12,7 @@ const companion = document.getElementById('companion')
 const companionName = document.getElementById('companion-name')
 const companionAvatar = document.getElementById('companion-avatar')
 const pairing = document.getElementById('pairing')
+const openModel = document.getElementById('open-model-api')
 const pairingForm = document.getElementById('pairing-form')
 const pairingToken = document.getElementById('pairing-token')
 const pairingFileButton = document.getElementById('pairing-file-button')
@@ -70,7 +71,6 @@ function announceReplies(items) {
 
 function showPairingError() {
   showStatus('需要配对令牌')
-  pairing.hidden = false
   if (needsPairing) return
   needsPairing = true
   pairing.open = true
@@ -81,6 +81,157 @@ async function request(action, data = {}) {
   const reply = await chrome.runtime.sendMessage({ action, windowId, ...data })
   if (!reply?.ok) throw Object.assign(new Error('Receiver unavailable'), { status: reply?.status })
   return reply.data
+}
+
+const showModelState = modelApiEditor()
+
+function modelApiEditor() {
+  const get = id => document.getElementById(id)
+  const dialog = get('model-api')
+  const form = get('model-api-form')
+  const fields = get('model-api-fields')
+  const provider = get('model-provider')
+  const base = get('model-base')
+  const name = get('model-name')
+  const path = get('model-path')
+  const keyMode = get('model-key-mode')
+  const key = get('model-key')
+  const keyWrap = get('model-key-wrap')
+  const summary = get('model-api-status')
+  const feedback = get('model-api-feedback')
+  const save = get('save-model-api')
+  const test = get('test-model-api')
+  const reload = get('reload-model-api')
+  const approve = get('approve-model-api')
+  const close = get('close-model-api')
+  let current
+  let active
+  let busy = false
+  let conflict = false
+  let opening = 0
+
+  function render() {
+    const restart = current?.revision && current.revision !== active?.revision && active?.state !== 'offline'
+    const canApprove = current && active?.state === 'approval' && active.revision === current.revision
+    const route = canApprove && active.route
+    let text = '先设置模型服务商和 API 密钥。'
+    if (!current) text = ''
+    else if (active?.state === 'offline') text = '共读助手未启动。设置后，请运行 npm start。'
+    else if (restart) text = '新设置已保存。请重启共读助手以应用。'
+    else if (route) text = `待确认：${route.provider} · ${route.endpoint}${route.hasQuery ? '（查询参数已隐藏）' : ''}。确认后，等待中的共读请求会发送到此接口。`
+    else if (active?.state === 'ready') text = '共读助手正在使用已加载的设置。'
+    else if (active?.state === 'legacy') text = '请重启共读助手，以查看当前模型状态。'
+    if (summary.textContent !== text) summary.textContent = text
+    keyWrap.hidden = keyMode.value !== 'replace'
+    fields.hidden = !current
+    const unavailable = !current || conflict
+    test.disabled = save.disabled = unavailable
+    fields.disabled = unavailable || busy
+    for (const button of [test, save]) button.setAttribute('aria-disabled', String(busy))
+    approve.hidden = !canApprove || conflict
+    approve.disabled = reload.disabled = busy
+    reload.hidden = Boolean(current) && !conflict
+  }
+
+  function load(values) {
+    current = values
+    active = values.active
+    if (values.providers) {
+      provider.replaceChildren(new Option('按地址自动识别', ''), ...values.providers.map(({ id, label }) => new Option(label, id)))
+    }
+    provider.value = values.provider
+    base.value = values.base
+    name.value = values.model
+    path.value = values.path
+    keyMode.value = 'keep'
+    keyMode.options[0].text = values.hasKey ? '保留已存密钥' : '不使用密钥'
+    key.value = ''
+  }
+
+  async function run(action, data, waiting, done) {
+    if (busy) return
+    const version = opening
+    busy = true
+    feedback.textContent = waiting
+    render()
+    try {
+      const result = await request(action, data)
+      if (version !== opening) return
+      if (result.error) feedback.textContent = result.error
+      else done(result)
+    } catch (error) {
+      if (version !== opening) return
+      conflict = error.status === 409
+      feedback.textContent = conflict ? '设置已在另一处修改。请重新读取后再试。' : error.status === 401
+        ? '请先完成接收端配对。' : '无法读取或更新模型设置。请确认接收端已启动，再重试。'
+    } finally {
+      if (version === opening) { busy = false; render() }
+    }
+  }
+
+  function read() {
+    if (conflict && !window.confirm('放弃未保存的模型设置并重新读取？')) return
+    return run('modelSettings', {}, '正在读取设置…', values => {
+      load(values)
+      conflict = false
+      feedback.textContent = ''
+    })
+  }
+
+  function settings() {
+    return { revision: current.revision, provider: provider.value, base: base.value, model: name.value, path: path.value,
+      keyMode: keyMode.value, key: keyMode.value === 'replace' ? key.value : '' }
+  }
+
+  openModel.addEventListener('click', () => {
+    current = active = undefined
+    busy = conflict = false
+    key.value = ''
+    opening++
+    dialog.showModal()
+    read()
+  })
+  close.addEventListener('click', () => dialog.close())
+  dialog.addEventListener('close', () => {
+    if (dialog.open) return
+    opening++
+    key.value = ''
+    openModel.focus({ preventScroll: true })
+  })
+  keyMode.addEventListener('change', () => {
+    key.value = ''
+    render()
+    if (!keyWrap.hidden) key.focus()
+  })
+  form.addEventListener('input', () => { if (!busy && !conflict) feedback.textContent = '' })
+  reload.addEventListener('click', read)
+  form.addEventListener('submit', event => {
+    event.preventDefault()
+    if (save.disabled || busy) return
+    return run('saveModelSettings', { settings: settings() }, '正在保存…', values => {
+      load(values)
+      feedback.textContent = values.active.revision === values.revision ? '已保存。' : '已保存。重启共读助手后生效。'
+      refresh()
+    })
+  })
+  test.addEventListener('click', () => {
+    if (test.disabled || busy) return
+    return run('testModelSettings', { settings: settings() }, '正在测试连接…', () => {
+      feedback.textContent = '测试成功，已收到模型回复。'
+    })
+  })
+  approve.addEventListener('click', () => {
+    if (approve.hidden || approve.disabled) return
+    return run('approveModelRoute', { approval: { route: active.route.id, revision: current.revision } }, '正在确认…', result => {
+      active = result.active
+      feedback.textContent = '已确认。共读助手可以使用此接口。'
+      close.focus()
+      refresh()
+    })
+  })
+  return model => {
+    if (dialog.open && model && !busy) { active = model; render() }
+  }
 }
 
 function showAvatar(avatar) {
@@ -267,11 +418,10 @@ async function refresh() {
     if (pairingAttempt) feedback.textContent = ''
     pairingAttempt = false
     needsPairing = false
-    const pairingHadFocus = pairing.contains(document.activeElement)
-    pairing.hidden = true
-    if (pairingHadFocus) messages.focus({ preventScroll: true })
+    showModelState(state.model)
     const stale = Boolean(state.bookId) && state.readerReady === false
-    let text = { ready: '已连接', working: '正在回复…', offline: '请启动共读助手' }[state.agent] || '正在连接…'
+    let text = { ready: '已连接', working: '正在回复…', offline: '请启动共读助手',
+      unconfigured: '请在连接设置中配置模型 API', approval: '模型接口已更改，请在连接设置中确认' }[state.agent] || '正在连接…'
     if (stale && state.agent === 'ready') text = '选段前请刷新阅读页'
     showStatus(text)
     const { bookId: readerBookId, readerTabId: nextTabId } = state
@@ -302,7 +452,6 @@ async function refresh() {
       showPairingError()
       if (pairingAttempt) feedback.textContent = '配对令牌无效，请重新粘贴或选择令牌文件。'
     } else {
-      pairing.hidden = false
       showStatus(error?.status ? `接收端返回错误（HTTP ${error.status}）` : '无法连接本机接收端')
       if (pairingAttempt) feedback.textContent = '令牌已保存，接收端暂时无法连接。'
     }
@@ -352,7 +501,6 @@ async function submit(event) {
     const text = error?.status === 401 ? '需要配对令牌，请先在上方「连接设置」中粘贴令牌。' : '发送失败，草稿已保留，请再发一次。'
     drafts.get(targetBook).error = text
     if (error?.status === 401 && bookId === targetBook) {
-      pairing.hidden = false
       pairing.open = true
     }
     if (bookId === targetBook) feedback.textContent = text

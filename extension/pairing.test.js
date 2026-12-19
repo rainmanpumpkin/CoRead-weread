@@ -18,6 +18,7 @@ function openPanel(sendMessage, store) {
   let activateTab
   let updateTab
   const document = fixtureDocument()
+  document.getElementById('pairing').hidden = false
   runInNewContext(sidebar, {
     document, crypto: { randomUUID }, characterEditor() {},
     chrome: { runtime: { sendMessage, getManifest: () => ({ version: 'test' }) },
@@ -109,7 +110,7 @@ test('pairing reports success or rejection after pasted and file inputs, even ac
     await oldPoll
     await setImmediate()
     assert.equal(panel.get('status').textContent, correct ? '已连接' : '需要配对令牌')
-    assert.equal(panel.get('pairing').hidden, correct)
+    assert.equal(panel.get('pairing').hidden, false)
     const feedback = panel.get('feedback').textContent
     if (correct) assert.equal(feedback, '')
     else assert.match(feedback, /无效/u)
@@ -143,7 +144,7 @@ test('pairing opens when an unavailable receiver first asks for a token, but res
 
   reply = state
   await panel.poll()
-  assert.equal(settings.hidden, true)
+  assert.equal(settings.hidden, false)
   assert.equal(panel.document.activeElement, draft)
 
   reply = { ok: false, status: 401 }
@@ -153,8 +154,8 @@ test('pairing opens when an unavailable receiver first asks for a token, but res
   token.focus()
   reply = state
   await panel.poll()
-  assert.equal(settings.hidden, true)
-  assert.equal(panel.document.activeElement, panel.get('messages'))
+  assert.equal(settings.hidden, false)
+  assert.equal(panel.document.activeElement, token)
 })
 
 test('repeated connection failures do not rewrite the live status until the diagnosis changes', async () => {
@@ -181,6 +182,7 @@ test('worker forwards exactly the current stored token and only exposes pairing 
   })
   const send = (action, url = sidebarUrl) => new Promise(resolve => listener({ action }, { url }, resolve))
   assert.equal((await send('version', 'https://weread.qq.com/')).ok, false)
+  assert.equal((await send('modelSettings', 'https://weread.qq.com/web/reader/example')).ok, false)
   assert.equal((await send('version')).data.token, true)
   for (const value of [undefined, 'token-1', 'different_token-2', undefined]) {
     token = value

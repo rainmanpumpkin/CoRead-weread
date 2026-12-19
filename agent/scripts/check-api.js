@@ -13,6 +13,7 @@
 import { realpathSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { createModelClient, ModelConfigError, ModelReplyError, ModelTransportError } from '../model-client.js'
+import { effectiveModelEnv } from '../model-settings.js'
 
 // Provider responses and configuration values may contain private data.
 // CLI diagnostics use only fixed messages, a known error type, or an HTTP status.
@@ -63,17 +64,21 @@ function setupDiagnostic(error) {
   return modelDiagnostic(error)
 }
 
+export function probeModel(client) {
+  return client.chat({
+    instruction: '你是接口连通性检查。只回复 OK。',
+    messages: [{ role: 'user', content: 'ping' }],
+    // Some models count reasoning against the same budget as visible text.
+    maxTokens: 512,
+  })
+}
+
 async function main() {
-  const client = createModelClient(process.env)
+  const client = createModelClient(effectiveModelEnv())
   console.log('正在发送测试请求…')
   const started = performance.now()
   try {
-    await client.chat({
-      instruction: '你是接口连通性检查。只回复 OK。',
-      messages: [{ role: 'user', content: 'ping' }],
-      // Some models count reasoning against the same budget as visible text.
-      maxTokens: 512,
-    })
+    await probeModel(client)
     console.log(`✅ 已收到可显示的测试回复（${Math.round(performance.now() - started)} ms）`)
   } catch (error) {
     console.error(`❌ 模型接口检查未通过（${Math.round(performance.now() - started)} ms）：${modelDiagnostic(error)}`)
