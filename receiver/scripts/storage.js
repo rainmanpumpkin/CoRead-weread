@@ -146,7 +146,7 @@ function copyOptional(source, destination) {
   if (value !== undefined) writeFile(destination, value)
 }
 
-function exportLegacy(root, destination, { openConversationStore, syncDirectory }) {
+function exportLegacy(root, destination, { openConversationStore, syncDirectory }, forOldAssistant) {
   if (stat(destination)) throw new Error('Export destination must not exist')
   const parent = path.dirname(destination)
   const staging = fs.mkdtempSync(path.join(parent, '.coread-legacy-'))
@@ -158,6 +158,7 @@ function exportLegacy(root, destination, { openConversationStore, syncDirectory 
     // Read committed WAL frames without checkpointing the source on close.
     const store = openConversationStore(root, { readOnly: true })
     try {
+      if (forOldAssistant && store.next()) throw new Error('Resolve the pending queue with the current assistant before exporting for CoRead 0.6.1')
       store.exportLegacy({
         rows: (kind, rows) => writeLines(path.join(inbox, logNames[kind]), rows),
         cursor: (kind, position) => writeFile(path.join(inbox, cursorNames[kind]), String(position)),
@@ -172,10 +173,12 @@ function exportLegacy(root, destination, { openConversationStore, syncDirectory 
     } finally { store.close() }
     for (const name of configNames) copyOptional(path.join(sourceInbox, name), path.join(inbox, name))
     const jobs = path.join(inbox, 'character-jobs')
-    const sourceJobs = path.join(sourceInbox, 'character-jobs')
     fs.mkdirSync(jobs, { mode: 0o700 })
-    for (const entry of names(sourceJobs)) {
-      if (entry.isFile() && jobName.test(entry.name)) copyOptional(path.join(sourceJobs, entry.name), path.join(jobs, entry.name))
+    if (!forOldAssistant) {
+      const sourceJobs = path.join(sourceInbox, 'character-jobs')
+      for (const entry of names(sourceJobs)) {
+        if (entry.isFile() && jobName.test(entry.name)) copyOptional(path.join(sourceJobs, entry.name), path.join(jobs, entry.name))
+      }
     }
     // A previously active page or heartbeat must not survive downgrade.
     writeFile(path.join(inbox, 'reading.json'), '{"active":false}')
@@ -190,10 +193,10 @@ process.umask(0o077)
 const [command, destination, ...extra] = process.argv.slice(2)
 try {
   if (command === 'import' && destination === undefined) console.log(JSON.stringify(importLegacy(dataDir, await loadSqliteStore())))
-  else if (command === 'export-legacy' && destination && !extra.length) {
-    exportLegacy(dataDir, path.resolve(destination), await loadSqliteStore())
+  else if (command === 'export-legacy' && destination && (!extra.length || extra.length === 1 && extra[0] === '--for-0.6.1')) {
+    exportLegacy(dataDir, path.resolve(destination), await loadSqliteStore(), extra.length === 1)
     console.log(JSON.stringify({ exported: true }))
-  } else throw new Error('Usage: node receiver/scripts/storage.js import | export-legacy <new-root> (stop receiver and agent first)')
+  } else throw new Error('Usage: node receiver/scripts/storage.js import | export-legacy <new-root> [--for-0.6.1] (stop receiver and agent first)')
 } catch (error) {
   // System exceptions include private paths. Operation errors use fixed text.
   console.error(error.code ? `Storage operation failed (${error.code})` : error.message)

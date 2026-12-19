@@ -9,6 +9,8 @@ import { test } from 'node:test'
 import { setTimeout as pause } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { SQLITE_QUEUE_WAKE } from '../shared/data.js'
+import { modelRoute } from '../agent/model-settings.js'
+import { resolveConfig } from '../agent/model-client.js'
 
 const candidateCheckout = fileURLToPath(new URL('../', import.meta.url))
 const sqlite = await import('node:sqlite').catch(error => {
@@ -173,10 +175,12 @@ test('SQLite cutover and legacy export preserve authenticated history, retry and
 
   model.listen(0, '127.0.0.1')
   await once(model, 'listening')
-  const agent = (root, backend, cwd) => launch('agent/index.js', { COREAD_DATA_DIR: root, COREAD_STORAGE: backend,
-    COREAD_PROVIDER: 'ollama', COREAD_API_KEY: '', COREAD_API_BASE: `http://127.0.0.1:${model.address().port}/v1` }, cwd)
+  const modelEnv = { COREAD_PROVIDER: 'ollama', COREAD_API_KEY: '', COREAD_API_BASE: `http://127.0.0.1:${model.address().port}/v1` }
+  const agent = (root, backend, cwd, overrides) => launch('agent/index.js', { COREAD_DATA_DIR: root, COREAD_STORAGE: backend,
+    ...modelEnv, ...overrides }, cwd)
   await mkdir(inbox, { recursive: true })
   await writeFile(path.join(inbox, '.auth-token'), token, { mode: 0o600 })
+  await writeFile(path.join(inbox, 'model-route.json'), JSON.stringify({ route: modelRoute(resolveConfig(modelEnv)).id }))
   const legacy = JSON.stringify({ ...context, content: 'legacy chat', timestamp: 1 }) + '\n'
   await writeFile(path.join(inbox, 'chat_input.jsonl'), legacy)
   await writeFile(path.join(inbox, '.chat_input_cursor'), '1')
@@ -213,16 +217,38 @@ test('SQLite cutover and legacy export preserve authenticated history, retry and
   const wal = `${database}-wal`
   const [originalDatabase, originalWal] = await Promise.all([readFile(database), readFile(wal)])
   assert.ok(originalWal.length > 0)
+  const oldDestination = path.join(dir, 'export-for-0.6.1')
+  const refused = storage(source, 'export-legacy', oldDestination, '--for-0.6.1')
+  assert.equal(refused.status, 1)
+  assert.match(refused.stderr, /Resolve the pending queue/u)
+  await assert.rejects(readdir(oldDestination), { code: 'ENOENT' })
   migrate('export-legacy', destination)
   assert.ok((await readFile(database)).equals(originalDatabase), 'export changed the source database')
   assert.ok((await readFile(wal)).equals(originalWal), 'export changed the source write-ahead log')
   assert.equal(await readFile(path.join(inbox, 'chat_input.jsonl'), 'utf8'), legacy)
   assert.match(await readFile(path.join(destination, 'books', context.bookId, 'discussions.jsonl'), 'utf8'), /收据留下了凭证/)
-  const downgraded = await receiver(destination, 'jsonl', downgrade)
+  const downgraded = await receiver(destination, 'jsonl', candidate)
   assert.deepEqual(await downgraded.history(), expected)
   interrupt = false
-  agent(destination, 'jsonl', downgrade)
+  agent(destination, 'jsonl', candidate)
   await waitFor('exported pending work resumed', async () => (await downgraded.history()).some(row => row.requestId === 'chat:pending' && row.role === 'assistant'))
   assert.equal(calls.filter(prompt => prompt === 'interrupt').length, 2)
   assert.equal(calls.filter(prompt => prompt === 'fails').length, 2)
+
+  const restored = await receiver(source, 'sqlite')
+  const resumed = agent(source, 'sqlite')
+  await waitFor('original queue drained', async () => (await restored.history()).some(row => row.requestId === 'chat:pending' && row.role === 'assistant'))
+  await stop(resumed)
+  const finalHistory = await restored.history()
+  await stop(restored.child)
+  migrate('export-legacy', oldDestination, '--for-0.6.1')
+  const oldReceiver = await receiver(oldDestination, 'jsonl', downgrade)
+  assert.deepEqual(await oldReceiver.history(), finalHistory)
+  if (legacyCheckout) {
+    const requestCount = calls.length
+    agent(oldDestination, 'jsonl', downgrade, { COREAD_MODEL: 'explicit-legacy-model' })
+    assert.equal((await oldReceiver.request('/chat', { ...context, id: 'after-rollback', content: 'legacy manual send' })).status, 200)
+    await waitFor('0.6.1 processed a new send', async () => (await oldReceiver.history()).some(row => row.requestId === 'chat:after-rollback' && row.role === 'assistant'))
+    assert.deepEqual(calls.slice(requestCount), ['legacy manual send'])
+  }
 })

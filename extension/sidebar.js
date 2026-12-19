@@ -113,27 +113,37 @@ function modelApiEditor() {
   let conflict = false
   let opening = 0
 
+  function dirty() {
+    return current && (provider.value !== current.provider || base.value.trim() !== current.base ||
+      name.value.trim() !== current.model || path.value.trim() !== current.path || keyMode.value === 'replace' ||
+      (keyMode.value === 'clear' && current.hasKey))
+  }
+
   function render() {
-    const restart = current?.revision && current.revision !== active?.revision && active?.state !== 'offline'
-    const canApprove = current && active?.state === 'approval' && active.revision === current.revision
-    const route = canApprove && active.route
+    const canApprove = current && active?.state === 'approval' && active.revision === current.revision && active.route
+    const route = active?.route
+    const destination = route && `${route.provider} · ${route.model} · ${route.endpoint}${route.hasQuery ? '（查询参数已隐藏）' : ''}`
+    const changed = dirty()
     let text = '先设置模型服务商和 API 密钥。'
     if (!current) text = ''
+    else if (conflict) text = '设置已在另一处修改。'
     else if (active?.state === 'offline') text = '共读助手未启动。设置后，请运行 npm start。'
-    else if (restart) text = '新设置已保存。请重启共读助手以应用。'
-    else if (route) text = `待确认：${route.provider} · ${route.endpoint}${route.hasQuery ? '（查询参数已隐藏）' : ''}。确认后，等待中的共读请求会发送到此接口。`
-    else if (active?.state === 'ready') text = '共读助手正在使用已加载的设置。'
-    else if (active?.state === 'legacy') text = '请重启共读助手，以查看当前模型状态。'
+    else if (active?.state === 'restart') text = '新设置已保存。请重启共读助手，等待中的请求会保留。'
+    else if (canApprove) text = `待确认：${destination}。${changed ? '请保存或撤销表单中的修改，再确认。' : '确认后，等待中的共读请求会发送到此模型。'}`
+    else if (active?.state === 'ready') text = `正在使用：${destination}`
+    else if (active?.state === 'legacy') text = '当前助手版本无法确认模型。请启动与接收端配套的助手。'
     if (summary.textContent !== text) summary.textContent = text
     keyWrap.hidden = keyMode.value !== 'replace'
     fields.hidden = !current
     const unavailable = !current || conflict
-    test.disabled = save.disabled = unavailable
+    test.disabled = unavailable
+    save.disabled = unavailable || !changed
     fields.disabled = unavailable || busy
     for (const button of [test, save]) button.setAttribute('aria-disabled', String(busy))
     approve.hidden = !canApprove || conflict
-    approve.disabled = reload.disabled = busy
-    reload.hidden = Boolean(current) && !conflict
+    approve.disabled = busy || Boolean(changed)
+    reload.disabled = busy
+    reload.hidden = Boolean(current) && !conflict && !(canApprove && changed)
   }
 
   function load(values) {
@@ -173,7 +183,7 @@ function modelApiEditor() {
   }
 
   function read() {
-    if (conflict && !window.confirm('放弃未保存的模型设置并重新读取？')) return
+    if (dirty() && !window.confirm('放弃未保存的模型设置并重新读取？')) return
     return run('modelSettings', {}, '正在读取设置…', values => {
       load(values)
       conflict = false
@@ -206,14 +216,18 @@ function modelApiEditor() {
     render()
     if (!keyWrap.hidden) key.focus()
   })
-  form.addEventListener('input', () => { if (!busy && !conflict) feedback.textContent = '' })
+  form.addEventListener('input', () => {
+    if (!busy && !conflict) feedback.textContent = ''
+    render()
+  })
   reload.addEventListener('click', read)
   form.addEventListener('submit', event => {
     event.preventDefault()
     if (save.disabled || busy) return
     return run('saveModelSettings', { settings: settings() }, '正在保存…', values => {
+      requestVersion++
       load(values)
-      feedback.textContent = values.active.revision === values.revision ? '已保存。' : '已保存。重启共读助手后生效。'
+      feedback.textContent = '已保存。'
       refresh()
     })
   })
@@ -226,14 +240,18 @@ function modelApiEditor() {
   approve.addEventListener('click', () => {
     if (approve.hidden || approve.disabled) return
     return run('approveModelRoute', { approval: { route: active.route.id, revision: current.revision } }, '正在确认…', result => {
+      requestVersion++
       active = result.active
-      feedback.textContent = '已确认。共读助手可以使用此接口。'
+      feedback.textContent = '已确认。'
       close.focus()
       refresh()
     })
   })
   return model => {
-    if (dialog.open && model && !busy) { active = model; render() }
+    if (!dialog.open || !model || busy) return
+    if (current && model.savedRevision !== undefined && current.revision !== model.savedRevision) conflict = true
+    active = model
+    render()
   }
 }
 
@@ -434,7 +452,8 @@ async function refresh() {
     showModelState(state.model)
     const stale = Boolean(state.bookId) && state.readerReady === false
     let text = { ready: '已连接', working: '正在回复…', offline: '请启动共读助手',
-      unconfigured: '请在连接设置中配置模型 API', approval: '模型接口已更改，请在连接设置中确认' }[state.agent] || '正在连接…'
+      unconfigured: '请在连接设置中配置模型 API', approval: '请在连接设置中确认模型',
+      restart: '请重启共读助手' }[state.agent] || '正在连接…'
     if (stale && state.agent === 'ready') text = '选段前请刷新阅读页'
     showStatus(text)
     const { bookId: readerBookId, readerTabId: nextTabId } = state

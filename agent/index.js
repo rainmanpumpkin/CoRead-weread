@@ -15,7 +15,7 @@ import { characterVoice, directQuestion, MEMORY_PROMPT, readingReply, READING_RE
 import { designCharacter } from './character-design.js'
 import { recall } from './scripts/recall.js'
 import { createModelClient, ModelConfigError, resolveConfig } from './model-client.js'
-import { approvedRoute, effectiveModelEnv, inheritLegacyRoute, modelRoute, savedModelSettings } from './model-settings.js'
+import { approvedRoute, effectiveModelEnv, modelRoute, savedModelSettings } from './model-settings.js'
 import { errorSummary, replyLog } from './logging.js'
 import { referenceNotes } from './memory-notes.js'
 import { claimAssistant } from './ownership.js'
@@ -79,6 +79,8 @@ try {
 }
 
 function modelState() {
+  try { if ((savedModelSettings()?.revision ?? null) !== modelRevision) return 'restart' }
+  catch { return 'restart' }
   if (!client) return 'unconfigured'
   return approvedRoute() === route.id ? 'ready' : 'approval'
 }
@@ -272,7 +274,6 @@ function directInput() {
 }
 
 async function main() {
-  if (route && modelRevision === null) inheritLegacyRoute(route.id)
   try { sweepStaleFiles() } catch { /* maintenance must never block startup */ }
   const rl = directInput()
   let busy = false
@@ -361,6 +362,9 @@ async function main() {
       const indexOfReplies = store ? null : replyIndex()
       const done = store ? request.completed : indexOfReplies.answered.has(id) || indexOfReplies.failed.has(id)
       const { reply, takeaway } = done ? {} : await answer(entry, kind, id)
+      // An already-started call may finish at the old destination. If it
+      // failed while the route was paused, keep the original work pending.
+      if (reply?.kind === 'error' && modelState() !== 'ready') return
       if (store) {
         if (!store.complete(request, reply, takeaway)) return
       } else {
@@ -420,6 +424,7 @@ async function main() {
   process.on('SIGINT', shutdown)
   process.on('SIGTERM', shutdown)
   console.log('CoRead 共读助手已启动')
+  if (modelState() === 'approval') console.log('等待确认模型。请在侧栏的「连接设置 → 模型 API」核对地址和模型。')
   rl?.prompt()
 }
 

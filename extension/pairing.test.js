@@ -19,6 +19,9 @@ function openPanel(sendMessage, store) {
   let updateTab
   const document = fixtureDocument()
   document.getElementById('pairing').hidden = false
+  document.getElementById('model-key-mode').options = [{}]
+  const model = document.getElementById('model-api')
+  model.showModal = () => { model.open = true }
   runInNewContext(sidebar, {
     document, crypto: { randomUUID }, characterEditor() {},
     chrome: { runtime: { sendMessage, getManifest: () => ({ version: 'test' }) },
@@ -82,6 +85,51 @@ test('send keeps the draft and request ID through generated transient failures',
     assert.equal(new Set(attempts.map(message => message.id)).size, 1)
     assert.ok(attempts.every(message => message.action === 'chat' && message.content === draft))
   }
+})
+
+test('model approval is for the loaded destination and is blocked by unsaved or externally saved edits', async () => {
+  const route = { id: 'route-a', provider: 'OpenRouter', model: 'vendor/approved-model', endpoint: 'https://example.com/v1/chat/completions' }
+  let active = { state: 'approval', revision: 'revision-a', savedRevision: 'revision-a', route }
+  const settings = { revision: 'revision-a', provider: 'openrouter', model: 'vendor/approved-model', base: '', path: '', hasKey: true }
+  const approvals = []
+  const panel = openPanel(async message => {
+    if (message.action === 'version') return success({ token: true })
+    if (message.action === 'state') return success({ ...state.data, model: active })
+    if (message.action === 'modelSettings') return success({ ...settings, active })
+    if (message.action === 'approveModelRoute') {
+      approvals.push(JSON.parse(JSON.stringify(message.approval)))
+      active = { ...active, state: 'ready' }
+      return success({ active })
+    }
+  })
+  await setImmediate()
+  panel.get('open-model-api').click()
+  await setImmediate()
+  const approve = panel.get('approve-model-api')
+  const name = panel.get('model-name')
+  const form = panel.get('model-api-form')
+  const summary = panel.get('model-api-status')
+  assert.equal(approve.hidden, false)
+  assert.equal(panel.get('save-model-api').disabled, true)
+  assert.match(summary.textContent, /vendor\/approved-model.*example\.com/u)
+  name.value = 'vendor/unsaved-model'
+  form.input()
+  assert.equal(approve.disabled, true)
+  assert.equal(panel.get('save-model-api').disabled, false)
+  await approve.click()
+  assert.deepEqual(approvals, [])
+  name.value = settings.model
+  form.input()
+  assert.equal(approve.disabled, false)
+  await approve.click()
+  assert.deepEqual(approvals, [{ route: route.id, revision: settings.revision }])
+
+  active = { ...active, state: 'restart', savedRevision: 'revision-b' }
+  await panel.poll()
+  await setImmediate()
+  assert.equal(approve.hidden, true)
+  assert.match(summary.textContent, /另一处修改/u)
+  assert.equal(panel.get('reload-model-api').hidden, false)
 })
 
 test('pairing reports success or rejection after pasted and file inputs, even across an old poll', async () => {

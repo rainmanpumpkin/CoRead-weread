@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
+import { modelRoute } from '../model-settings.js'
+import { resolveConfig } from '../model-client.js'
 
 const exec = promisify(execFile)
 const gatewayKey = 'fixture-private-weread-key'
@@ -61,9 +63,14 @@ async function fixture(t, gateway, modelFailure = false) {
     return new Promise(resolve => server.close(resolve))
   })
   const base = `http://127.0.0.1:${server.address().port}`
+  const modelEnv = { COREAD_PROVIDER: 'custom', COREAD_API_BASE: `${base}/v1`, COREAD_API_KEY: modelKey }
+  const inbox = path.join(dir, 'receiver', 'inbox')
+  await mkdir(inbox, { recursive: true })
   return {
     profile: path.join(dir, 'agent', 'profile.md'), gatewayCalls, modelCalls, redirects: () => redirects,
-    async run({ shortDeadline = false, env = {} } = {}) {
+    async run({ shortDeadline = false, env = {}, approved = true, saved } = {}) {
+      if (saved) await writeFile(path.join(inbox, 'model-settings.json'), JSON.stringify({ revision: 'saved', env: { ...modelEnv, ...saved } }))
+      if (approved) await writeFile(path.join(inbox, 'model-route.json'), JSON.stringify({ route: modelRoute(resolveConfig({ ...modelEnv, ...saved })).id }))
       const setup = `
         const fetchUrl = globalThis.fetch
         globalThis.fetch = (url, request) => {
@@ -82,7 +89,7 @@ async function fixture(t, gateway, modelFailure = false) {
       try {
         const result = await exec(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(setup)}`, 'agent/scripts/coldstart.js'], {
           cwd: dir, timeout: 6_000,
-          env: { WEREAD_API_KEY: gatewayKey, COREAD_PROVIDER: 'custom', COREAD_API_BASE: `${base}/v1`, COREAD_API_KEY: modelKey, ...env },
+          env: { WEREAD_API_KEY: gatewayKey, ...modelEnv, ...env },
         })
         return { ...result, code: 0 }
       } catch (error) {
@@ -118,6 +125,23 @@ test('coldstart imports through the configured model and keeps private content i
   assert.match(profile, new RegExp(draft))
   assert.doesNotMatch(profile, /old-fixture-profile/u)
   if (process.platform !== 'win32') assert.equal((await stat(setup.profile)).mode & 0o777, 0o600)
+})
+
+test('coldstart uses the saved route and checks approval before fetching any samples', async t => {
+  const setup = await fixture(t, () => false)
+  const saved = { COREAD_MODEL: 'approved-model', COREAD_API_KEY: 'saved-fixture-key' }
+  const env = { COREAD_MODEL: 'old-model', COREAD_API_BASE: 'http://127.0.0.1:0/old' }
+  const paused = await setup.run({ saved, env, approved: false })
+  assert.equal(paused.code, 1)
+  assert.match(paused.stderr, /模型设置未确认/u)
+  assert.deepEqual([setup.gatewayCalls, setup.modelCalls], [[], []])
+
+  const result = await setup.run({ saved, env })
+  assert.equal(result.code, 0, result.stderr)
+  assert.match(result.stdout, /approved-model.*\/v1\/chat\/completions[\s\S]*拉取微信读书书架/u)
+  assert.equal(setup.modelCalls[0].payload.model, 'approved-model')
+  assert.equal(setup.modelCalls[0].auth, 'Bearer saved-fixture-key')
+  assert.doesNotMatch(result.stdout + result.stderr, /saved-fixture-key/u)
 })
 
 test('coldstart refuses redirects on all gateway methods without forwarding the request', async t => {

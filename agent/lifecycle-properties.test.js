@@ -7,6 +7,8 @@ import path from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as pause } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { modelRoute } from './model-settings.js'
+import { resolveConfig } from './model-client.js'
 
 const agentPath = fileURLToPath(new URL('./index.js', import.meta.url))
 const receiverPath = fileURLToPath(new URL('../receiver/index.js', import.meta.url))
@@ -106,10 +108,12 @@ async function sandbox(t, { defaultData = false } = {}) {
     await write('characters.json', roster)
   }
 
+  const modelEnv = { COREAD_PROVIDER: 'ollama', COREAD_API_BASE: 'http://127.0.0.1:0/v1' }
+  await write('model-route.json', { route: modelRoute(resolveConfig(modelEnv)).id })
   function start(env = {}) {
     const child = fork(script, [], {
       execArgv: ['--import', preload], stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      env: { COREAD_DATA_DIR: defaultData ? '' : dir, COREAD_PROVIDER: 'ollama', COREAD_API_BASE: 'http://127.0.0.1:0/v1', TZ: 'UTC', ...env },
+      env: { COREAD_DATA_DIR: defaultData ? '' : dir, ...modelEnv, TZ: 'UTC', ...env },
     })
     const requests = []
     const settled = new Map()

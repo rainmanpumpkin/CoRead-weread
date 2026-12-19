@@ -6,6 +6,17 @@ import http from 'node:http'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
+import { modelRoute } from './model-settings.js'
+import { resolveConfig } from './model-client.js'
+
+async function approvedModelEnv(dir, server) {
+  const env = { COREAD_DATA_DIR: dir, COREAD_PROVIDER: 'ollama', COREAD_API_KEY: 'test',
+    COREAD_API_BASE: `http://127.0.0.1:${server.address().port}` }
+  const inbox = path.join(dir, 'inbox')
+  await mkdir(inbox, { recursive: true })
+  await writeFile(path.join(inbox, 'model-route.json'), JSON.stringify({ route: modelRoute(resolveConfig(env)).id }))
+  return env
+}
 
 test('agent shuts down cleanly through each supported signal, including during a reply', { timeout: 10_000 }, async () => {
   for (const signal of ['SIGINT', 'SIGTERM']) {
@@ -17,7 +28,7 @@ test('agent shuts down cleanly through each supported signal, including during a
       }).listen(0, '127.0.0.1')
       await once(server, 'listening')
       const agent = spawn(process.execPath, ['agent/index.js'], {
-        env: { ...process.env, COREAD_DATA_DIR: dir, COREAD_API_KEY: 'test', COREAD_API_BASE: `http://127.0.0.1:${server.address().port}` },
+        env: await approvedModelEnv(dir, server),
         stdio: ['ignore', 'pipe', 'inherit'],
       })
       const exited = once(agent, 'exit')
@@ -119,7 +130,7 @@ test('complete prompt history matches a backward scan of the eight latest non-er
   }).listen(0, '127.0.0.1')
   await once(server, 'listening')
   const agent = spawn(process.execPath, ['agent/index.js'], {
-    env: { COREAD_DATA_DIR: dir, COREAD_API_KEY: 'test', COREAD_API_BASE: `http://127.0.0.1:${server.address().port}` },
+    env: await approvedModelEnv(dir, server),
     stdio: ['ignore', 'pipe', 'inherit'],
   })
   const exited = once(agent, 'exit')
@@ -158,7 +169,7 @@ test('idle ticks with notes disabled never read the reply log', { timeout: 10_00
   }).listen(0, '127.0.0.1')
   await once(server, 'listening')
   const agent = spawn(process.execPath, ['agent/index.js'], {
-    env: { ...process.env, COREAD_DATA_DIR: dir, COREAD_API_KEY: 'test', COREAD_API_BASE: `http://127.0.0.1:${server.address().port}` },
+    env: await approvedModelEnv(dir, server),
     stdio: ['ignore', 'pipe', 'inherit'],
   })
   const exited = once(agent, 'exit')
@@ -201,7 +212,7 @@ test('foreground input preempts a pending character preview before resuming it',
   const startedPreview = once(server, 'inference-1')
   const resumedPreview = once(server, 'inference-3')
   const agent = spawn(process.execPath, ['agent/index.js'], {
-    env: { ...process.env, COREAD_DATA_DIR: dir, COREAD_API_KEY: 'test', COREAD_API_BASE: `http://127.0.0.1:${server.address().port}` },
+    env: await approvedModelEnv(dir, server),
     stdio: ['ignore', 'pipe', 'inherit'],
   })
   const exited = once(agent, 'exit')

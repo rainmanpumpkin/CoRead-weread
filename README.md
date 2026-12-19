@@ -15,10 +15,10 @@ node receiver/index.js
 1. 打开 `chrome://extensions/`，开启「开发者模式」并「加载已解压的扩展程序」，选择本项目的 `extension/` 目录。如果在升级旧版，重新加载扩展后也要刷新阅读页。
 2. 从 Chrome 工具栏打开 CoRead 侧栏。在「连接设置 → 接收端配对」点「选择文件」，选中接收端生成的 `receiver/inbox/.auth-token`。自定义 `COREAD_DATA_DIR` 时，令牌在该目录的 `inbox/.auth-token`。如果接收端通过 `COREAD_AUTH_TOKEN` 启动，请粘贴该变量的值。令牌保存在当前 Chrome 个人资料中。
 3. 打开「连接设置 → 模型 API」，选择服务商，填写 API 密钥。接口地址和模型名称可留空使用服务商默认值，也可自行填写。点击「测试连接」确认接口能返回测试文本，再点「保存」。本地无密钥接口可保持「不使用密钥」。
-4. 另开终端，从项目目录运行 `cd agent`，再运行 `npm start`。如果助手已经在运行，先停止再重启。首次通过侧栏配置或更换接口后，在「模型 API」中核对地址，点「确认使用此接口」。确认后助手才会向该接口处理等待中的共读请求。
+4. 另开终端，从项目目录运行 `cd agent`，再运行 `npm start`。第一次运行或更换接口、模型后，在「模型 API」中核对已加载的地址和模型，点「确认使用此模型」。保存期间已经开始的请求可以在原接口完成；等待中的请求会保留，直到助手重启并加载已确认的设置。
 5. 打开 [微信读书网页版](https://weread.qq.com/) 并进入一本书。在正文选段，点「共读」并发送；也可以在侧栏发消息。发送失败时草稿会留在输入框；发送成功但模型未回复时，可用消息旁的「重试」。
 
-已有 `agent/.env` 的安装可继续使用该文件启动。侧栏保存后，通用模型设置以数据目录下的 `inbox/model-settings.json` 为准；其中的密钥只存在本机的私有文件中，不会回填到侧栏或写入 Chrome 存储。`agent/.env` 不会被修改。首次升级会沿用原助手启动时已配置的接口；之后如更换接口则需要确认。通过终端启动时，如有自定义 `COREAD_DATA_DIR`，两个进程请使用同一个绝对路径。
+已有 `agent/.env` 的安装可继续使用该文件启动。首次升级时，CoRead 无法确认旧助手实际用过的接口和模型，因此先保留队列，等你核对并确认。若要保留 0.6.1 的预设，Hy4 可显式设置 `COREAD_API_BASE=https://api.hunyuan.cloud.tencent.com/v1`，MiniMax 可设置 `COREAD_API_BASE=https://api.minimax.chat/v1` 和 `COREAD_MODEL=MiniMax-M2.7`，Gemini 可设置 `COREAD_MODEL=gemini-3-flash`。侧栏保存后，以数据目录下的 `inbox/model-settings.json` 为准。密钥保存在本机的私有文件中，不会回填到侧栏或写入 Chrome 存储。`agent/.env` 不会被修改。使用自定义 `COREAD_DATA_DIR` 时，两个进程请使用同一个绝对路径。
 
 ### 服务商配置参考
 
@@ -74,7 +74,7 @@ node receiver/index.js
 - 联网生成时，公开资料站点可能收到角色名和来源作品名，指定网页会收到普通的公开网页请求。微信读书选段留在当前 Chrome 窗口的参考列表，直到移除、保存使用这些选段的草稿或关闭窗口。网页和参考选段只用于角色生成，不会作为共读对话或记忆发送。
 - 随附的 Chrome 扩展连接 `127.0.0.1:7239`，使用扩展时请让接收端监听该端口。历史和写入接口限制浏览器跨来源访问。`agent/.env`、阅读记录和个人画像由 `.gitignore` 排除。
 
-`npm run coldstart` 是可选的阅读画像导入，与正常启动无关。配置 `WEREAD_API_KEY` 后，它会读取微信读书的书架、笔记概况和划线样本，将样本发送给所配置的模型。若获取划线时遇到限流，会用已取得的样本继续生成。生成成功后，结果会覆盖 `agent/profile.md`。终端显示步骤和故障提示，不显示阅读内容或服务商返回的详情。
+`npm run coldstart` 是可选的阅读画像导入，与正常启动无关。配置 `WEREAD_API_KEY` 后，它会读取微信读书的书架、笔记概况和划线样本。命令使用与助手相同的模型设置，在读取前显示已经确认的接口和模型，在发送样本前再次检查确认状态。若获取划线时遇到限流，会用已取得的样本继续生成。生成成功后，结果会覆盖 `agent/profile.md`。终端不显示密钥、阅读内容或服务商返回的详情。
 
 ## 可选：SQLite 对话存储试用
 
@@ -82,6 +82,7 @@ node receiver/index.js
 
 1. 停止接收端和共读助手。在项目根目录运行 `node receiver/scripts/storage.js import`。原 JSONL 不会改动。若使用自定义数据目录，在导入、导出及两个进程中都将 `COREAD_DATA_DIR` 设为**同一个绝对路径**。
 2. 将 `COREAD_STORAGE=sqlite` 同时用于 `node receiver/index.js` 和 `cd agent && npm start`。扩展和配对令牌继续使用原有设置。切换后不要在该目录运行旧版进程。
-3. 若需退回 JSONL，先停止两个进程，再运行 `node receiver/scripts/storage.js export-legacy /绝对路径/新目录`。目标目录必须尚不存在。导出包含切换后新增的对话、摘记、队列位置、角色、配对文件及侧栏保存的模型设置（含密钥），请将它作为私人备份保管。通过环境变量设置的令牌、`agent/.env` 和旧阅读画像不在导出范围内；如果同时切换代码目录，请在新目录单独保留所需配置和画像。去掉 `COREAD_STORAGE=sqlite`，让两个进程的 `COREAD_DATA_DIR` 都指向新目录后启动。早期版本只识别 `agent/.env` 或环境变量中的模型设置。
+3. 若需用当前版本退回 JSONL，先停止两个进程，再运行 `node receiver/scripts/storage.js export-legacy /绝对路径/新目录`。目标目录必须尚不存在。导出包含对话、摘记、队列位置、角色、配对文件及侧栏模型设置（含密钥），请作为私人备份保管。环境变量、`agent/.env` 和旧阅读画像不在导出范围内。去掉 `COREAD_STORAGE=sqlite`，让两个进程的 `COREAD_DATA_DIR` 都指向新目录后启动。
+4. 若同时退回 **0.6.1**，先在当前版本处理完等待中的请求，再停止两个进程。SQLite 使用 `export-legacy /绝对路径/新目录 --for-0.6.1`：有未处理的请求时会拒绝导出，旧版也不会收到未处理的角色任务。JSONL 同样要等队列清空，并用数据目录副本去掉 `inbox/character-jobs` 后再启动旧版。0.6.1 忽略侧栏的模型设置和发送确认。启动旧助手前，在它自己的 `agent/.env` 或环境变量中明确配置并核对接口地址、模型和密钥。不要让旧助手读取含待处理请求的私人备份。
 
 基于 [lexielin99-code/CoRead-weread](https://github.com/lexielin99-code/CoRead-weread)。上游 README 标注 MIT；完整许可证及版权声明待确认。

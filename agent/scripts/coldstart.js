@@ -13,7 +13,8 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { createModelClient } from '../model-client.js'
+import { createModelClient, resolveConfig } from '../model-client.js'
+import { approvedRoute, effectiveModelEnv, modelRoute, savedModelSettings } from '../model-settings.js'
 import { modelDiagnostic } from './check-api.js'
 
 const SKILL_VERSION = '1.0.6'
@@ -168,9 +169,19 @@ ${highlightsSample}
 }
 
 async function main() {
-  const client = createModelClient(process.env)
   const key = process.env.WEREAD_API_KEY?.trim()
   if (!key) throw new WeReadError('请设置 WEREAD_API_KEY 环境变量。')
+  const saved = savedModelSettings()
+  const env = effectiveModelEnv(saved)
+  const route = modelRoute(resolveConfig(env))
+  function checkApproval() {
+    if (approvedRoute() !== route.id || (savedModelSettings()?.revision ?? null) !== (saved?.revision ?? null)) {
+      throw new WeReadError('模型设置未确认或已变更。请在侧栏核对地址和模型，再运行阅读画像导入。')
+    }
+  }
+  checkApproval()
+  console.log(`阅读样本将发送至 ${route.provider} · ${route.model} · ${route.endpoint}${route.hasQuery ? '（查询参数已隐藏）' : ''}`)
+  const client = createModelClient(env)
   let upgradeAvailable = false
   const callGateway = params => wereadCall(key, params, () => { upgradeAvailable = true })
   console.log('📚 拉取微信读书书架…')
@@ -201,6 +212,7 @@ async function main() {
   }
   if (skipped.size) console.warn(`部分划线样本未能读取，继续使用已取得的数据。${[...skipped].join(' ')}`)
 
+  checkApproval()
   console.log('🤖 正在生成阅读画像…')
   const profileContent = await distillProfile(client, shelf, notebooks, allHighlights)
   const profile = fileURLToPath(new URL('../profile.md', import.meta.url))

@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { parseEnv } from 'node:util'
 import { inbox, readJson, writeJson } from '../shared/data.js'
-import { isLocalBase, ModelConfigError, normalizeProvider, redactText, resolveConfig } from './model-client.js'
+import { isLocalBase, ModelConfigError, modelEndpoint, modelName, normalizeProvider, redactText, resolveConfig } from './model-client.js'
 
 const settingsFile = inbox('model-settings.json')
 const approvalFile = inbox('model-route.json')
@@ -34,25 +34,17 @@ function editableSettings() {
 }
 
 export function modelRoute(config) {
-  const suffix = config.nativeAnthropic ? '/messages' : config.nativeGemini ? '/models/' : config.path
-  const destination = new URL(config.base + suffix)
-  const id = createHash('sha256').update(JSON.stringify([config.provider, destination.href])).digest('hex')
-  return { id, provider: config.label,
-    endpoint: redactText(destination.origin + destination.pathname, config.key), hasQuery: Boolean(destination.search) }
+  const destination = new URL(modelEndpoint(config))
+  const model = modelName(config)
+  const id = createHash('sha256').update(JSON.stringify([config.provider, destination.href, model])).digest('hex')
+  const redact = value => redactText(redactText(value, config.key), encodeURIComponent(config.key))
+  return { id, provider: config.label, model: redact(model),
+    endpoint: redact(destination.origin + destination.pathname), hasQuery: Boolean(destination.search) }
 }
 
 export function approvedRoute() { return readJson(approvalFile)?.route }
 
 export function approveRoute(route) { writeJson(approvalFile, { route }) }
-
-export function inheritLegacyRoute(route) {
-  if (fs.existsSync(approvalFile)) return
-  const temporary = `${approvalFile}.${randomUUID()}.tmp`
-  try {
-    fs.writeFileSync(temporary, JSON.stringify({ route }), { mode: 0o600, flag: 'wx' })
-    try { fs.linkSync(temporary, approvalFile) } catch (error) { if (error.code !== 'EEXIST') throw error }
-  } finally { fs.rmSync(temporary, { force: true }) }
-}
 
 function project({ revision, env }) {
   const key = env.COREAD_API_KEY?.trim()
@@ -97,12 +89,13 @@ export function prepareModelSettings(data) {
     env.COREAD_API_PATH = previous.env.COREAD_API_PATH
   }
   const nextConfig = resolveConfig({ ...env, COREAD_API_KEY: 'route-check' })
-  const sameRoute = previousConfig && modelRoute(previousConfig).id === modelRoute(nextConfig).id
-  if (keyMode === 'keep' && key && !sameRoute) return { replaceKey: true }
-  if (/[?#\\]/u.test(data.path) || (!sameRoute && !isLocalBase(nextConfig.base) && !nextConfig.base.startsWith('https://'))) {
+  // A model change needs fresh dispatch approval but can use the same API key.
+  const sameEndpoint = sameBase && modelEndpoint(previousConfig) === modelEndpoint({ ...nextConfig, model: previousConfig.model })
+  if (keyMode === 'keep' && key && !sameEndpoint) return { replaceKey: true }
+  if (/[?#\\]/u.test(data.path) || (!sameEndpoint && !isLocalBase(nextConfig.base) && !nextConfig.base.startsWith('https://'))) {
     throw new ModelConfigError('Invalid endpoint')
   }
-  if (sameRoute) {
+  if (sameEndpoint) {
     env.COREAD_ORG_ID = previous.env.COREAD_ORG_ID || ''
     env.COREAD_PROJECT_ID = previous.env.COREAD_PROJECT_ID || ''
   }

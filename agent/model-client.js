@@ -282,8 +282,16 @@ function providerError(data) {
   return trimmed(data?.error?.message) || trimmed(data?.error)
 }
 
+export const modelName = config => config.nativeGemini ? config.model.replace(/^models\//u, '') : config.model
+
+export function modelEndpoint(config) {
+  if (config.nativeGemini) return `${config.base}/models/${encodeURIComponent(modelName(config))}:generateContent`
+  if (config.nativeAnthropic) return `${config.base}/messages`
+  return `${config.base}${config.path}`
+}
+
 function openAIRequest(config, post, redact) {
-  const url = `${config.base}${config.path}`
+  const url = modelEndpoint(config)
   const miniMax = config.provider === 'minimax'
   const nativeMiniMax = miniMax && url.split(/[?#]/u, 1)[0].endsWith('/text/chatcompletion_v2')
   const headers = {}
@@ -337,8 +345,8 @@ function nativeTurns(messages, assistantRole) {
 }
 
 function geminiRequest(config, post, redact) {
-  const model = config.model.replace(/^models\//u, '')
-  const url = `${config.base}/models/${encodeURIComponent(model)}:generateContent`
+  const model = modelName(config)
+  const url = modelEndpoint(config)
   return {
     jsonFallback: true,
     async send({ messages, instruction, maxTokens, temperature, json, signal }) {
@@ -370,7 +378,7 @@ function geminiRequest(config, post, redact) {
 }
 
 function anthropicRequest(config, post, redact) {
-  const url = `${config.base}/messages`
+  const url = modelEndpoint(config)
   return {
     jsonFallback: false,
     shouldRetry(response) {

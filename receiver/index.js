@@ -14,7 +14,7 @@ import {
 import { sweepStaleFiles } from '../shared/sweep.js'
 import { readerHistory } from './history.js'
 import { createModelClient, ModelConfigError, PROVIDERS } from '../agent/model-client.js'
-import { approveRoute, approvedRoute, modelSettingsView, prepareModelSettings, saveModelSettings } from '../agent/model-settings.js'
+import { approveRoute, approvedRoute, modelSettingsView, prepareModelSettings, savedModelSettings, saveModelSettings } from '../agent/model-settings.js'
 import { modelDiagnostic, probeModel } from '../agent/scripts/check-api.js'
 
 // Runtime data is private; keep new files and directories owner-only.
@@ -107,15 +107,17 @@ function freshAgent() {
 }
 
 function activeModel(status = freshAgent()) {
+  const savedRevision = savedModelSettings()?.revision ?? null
   const model = status?.model
-  if (!model) return { state: status ? 'legacy' : 'offline' }
-  if (!model.route) return model
-  return { ...model, state: approvedRoute() === model.route.id ? 'ready' : 'approval' }
+  if (!model) return { state: status ? 'legacy' : 'offline', savedRevision }
+  if (model.revision !== savedRevision) return { ...model, state: 'restart', savedRevision }
+  if (!model.route) return { ...model, savedRevision }
+  return { ...model, savedRevision, state: approvedRoute() === model.route.id ? 'ready' : 'approval' }
 }
 
 function connectionStatus(status, model) {
   if (!status) return 'offline'
-  if (model.state === 'approval' || model.state === 'unconfigured') return model.state
+  if (['approval', 'unconfigured', 'restart'].includes(model.state)) return model.state
   return status.busy ? 'working' : 'ready'
 }
 
