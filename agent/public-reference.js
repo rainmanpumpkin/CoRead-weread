@@ -57,7 +57,12 @@ export async function readPublicReference(value, { signal, json = false }) {
     if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
       const target = response.headers.location
       response.destroy()
-      url = target && referenceUrl(URL.parse(target, url)?.href)
+      const next = target && referenceUrl(URL.parse(target, url)?.href)
+      // Wiki API URLs carry lookup terms. Validate the redirect before sending it.
+      if (json && next && (next.hostname !== url.hostname || (url.protocol === 'https:' && next.protocol !== 'https:'))) {
+        throw new Error('Unsafe reference redirect')
+      }
+      url = next
       continue
     }
     const type = (response.headers['content-type'] || '').toLowerCase()

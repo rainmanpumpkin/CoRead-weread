@@ -10,94 +10,118 @@
  *   node agent/scripts/coldstart.js
  */
 
-import fs from 'fs'
-import path from 'path'
-import { fileURLToPath } from 'url'
+import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { createModelClient } from '../model-client.js'
+import { modelDiagnostic } from './check-api.js'
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const AGENT_DIR = path.join(__dirname, '..')
-const SKILL_VERSION = '1.0.3'
+const SKILL_VERSION = '1.0.6'
 const GATEWAY = 'https://i.weread.qq.com/api/agent/gateway'
+const MAX_GATEWAY_BODY_BYTES = 8 * 1024 * 1024
+const GATEWAY_TIMEOUT = '微信读书接口请求超时，请检查网络后重试。'
+const GATEWAY_UPGRADE = '微信读书接口要求升级，请更新 CoRead 后重试。'
+const GATEWAY_UPGRADE_NOTICE = '微信读书提示可升级，请更新 CoRead。'
 
-const WEREAD_KEY = process.env.WEREAD_API_KEY
-let client
-try {
-  client = createModelClient(process.env)
-} catch (error) {
-  console.error('❌', error.message)
-  process.exit(1)
+class WeReadError extends Error {
+  constructor(message, status) {
+    super(message)
+    this.status = status
+  }
 }
 
-if (!WEREAD_KEY) {
-  console.error('❌ 请设置 WEREAD_API_KEY 环境变量')
-  process.exit(1)
+function gatewayStatus(status) {
+  const hint = status === 401 || status === 403 ? '请检查 WEREAD_API_KEY 是否有效并已获得授权。'
+    : status === 429 ? '请求过于频繁，请稍后重试。'
+      : status >= 500 ? '服务暂时不可用，请稍后重试。'
+        : '请求未成功，请检查微信读书接口状态。'
+  return `微信读书接口（HTTP ${status}）：${hint}`
 }
 
-// ── weread API 调用封装 ────────────────────────────────────────────────────
-async function wereadCall(params) {
-  const body = { ...params, skill_version: SKILL_VERSION }
-  const resp = await fetch(GATEWAY, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${WEREAD_KEY}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(body),
-    // 密钥在 Authorization 头里，跟随重定向可能把它带到别的主机。
-    redirect: 'error',
-    signal: AbortSignal.timeout(20_000),
-  })
-  const data = await resp.json()
-  if (data.upgrade_info) {
-    console.error('⚠️  weread skill 需要升级：', data.upgrade_info.message)
-    process.exit(1)
+async function readGatewayBody(response) {
+  const tooLarge = '微信读书接口响应过大，无法读取。'
+  if (Number(response.headers.get('content-length')) > MAX_GATEWAY_BODY_BYTES) {
+    await response.body?.cancel().catch(() => {})
+    throw new WeReadError(tooLarge)
   }
-  if (data.errcode && data.errcode !== 0) {
-    throw new Error(`weread API error: ${data.errmsg || JSON.stringify(data)}`)
+  const chunks = []
+  let size = 0
+  for await (const chunk of response.body || []) {
+    size += chunk.byteLength
+    if (size > MAX_GATEWAY_BODY_BYTES) throw new WeReadError(tooLarge)
+    chunks.push(chunk)
   }
+  return JSON.parse(Buffer.concat(chunks, size).toString('utf8'))
+}
+
+// Keep gateway details out of diagnostics; responses may include reading data.
+async function wereadCall(key, params, warnUpgrade) {
+  const signal = AbortSignal.timeout(20_000)
+  let response
+  try {
+    response = await fetch(GATEWAY, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...params, skill_version: SKILL_VERSION }),
+      redirect: 'error',
+      signal,
+    })
+  } catch {
+    throw new WeReadError(signal.aborted ? GATEWAY_TIMEOUT : '无法连接微信读书接口，请检查网络和接口状态。')
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {})
+    if (response.status === 426) throw new WeReadError(GATEWAY_UPGRADE, response.status)
+    throw new WeReadError(gatewayStatus(response.status), response.status)
+  }
+  let data
+  try {
+    data = await readGatewayBody(response)
+  } catch (error) {
+    if (error instanceof WeReadError) throw error
+    throw new WeReadError(signal.aborted ? GATEWAY_TIMEOUT : '微信读书接口未返回可用数据。')
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new WeReadError('微信读书接口未返回可用数据。')
+  }
+  if (data.errcode && data.errcode !== '0') {
+    throw new WeReadError('微信读书接口拒绝了请求，请检查 WEREAD_API_KEY 和接口状态。')
+  }
+  // Successful replies can carry an advisory alongside usable business data.
+  if (data.upgrade_info) warnUpgrade()
   return data
 }
 
-// ── 1. 拉取书架 ────────────────────────────────────────────────────────────
-async function fetchShelf() {
-  console.log('📚 拉取书架...')
-  const data = await wereadCall({ api_name: '/shelf/sync' })
-  return data.books || []
+function readingRows(rows) {
+  if (rows == null) return []
+  if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== 'object' || Array.isArray(row))) {
+    throw new WeReadError('微信读书接口未返回可用数据。')
+  }
+  return rows
 }
 
-// ── 2. 拉取全量笔记本列表（所有有划线的书） ──────────────────────────────
-async function fetchAllNotebooks() {
-  console.log('📝 拉取笔记本列表...')
+async function fetchAllNotebooks(callGateway) {
   const books = []
-  let lastSort = undefined
+  const seenCursors = new Set()
+  let lastSort
   while (true) {
     const params = { api_name: '/user/notebooks', count: 100 }
     if (lastSort !== undefined) params.lastSort = lastSort
-    const data = await wereadCall(params)
-    if (data.books) books.push(...data.books)
-    if (!data.hasMore) break
-    lastSort = data.books[data.books.length - 1]?.sort
+    const data = await callGateway(params)
+    const page = readingRows(data.books)
+    for (const book of page) books.push(book)
+    if (!data.hasMore || data.hasMore === '0') break
+    lastSort = page.at(-1)?.sort
+    if (!(Number.isFinite(lastSort) || (typeof lastSort === 'string' && lastSort.length)) || seenCursors.has(String(lastSort))) {
+      throw new WeReadError('微信读书接口未能继续拉取笔记本，请稍后重试。')
+    }
+    seenCursors.add(String(lastSort))
     await new Promise(r => setTimeout(r, 200))
   }
-  console.log(`  → ${books.length} 本书有笔记`)
   return books
 }
 
-// ── 3. 拉取某本书的划线 ────────────────────────────────────────────────────
-async function fetchBookmarks(bookId) {
-  try {
-    const data = await wereadCall({ api_name: '/book/bookmarklist', bookId })
-    return data.updated || []
-  } catch {
-    return []
-  }
-}
-
-// ── 4. 用 LLM API 蒸馏阅读画像 ──────────────────────────────────────────────
-async function distillProfile(shelfBooks, notebookBooks, sampleHighlights) {
-  console.log('🤖 正在蒸馏阅读画像...')
-
+async function distillProfile(client, shelfBooks, notebookBooks, sampleHighlights) {
   const shelfSummary = shelfBooks.slice(0, 50).map(b =>
     `- 《${b.title}》${b.author || ''}`
   ).join('\n')
@@ -143,39 +167,59 @@ ${highlightsSample}
   return client.chat({ messages: [{ role: 'user', content: prompt }], maxTokens: 1024, temperature: 0.4 })
 }
 
-// ── main ────────────────────────────────────────────────────────────────────
 async function main() {
-  console.log('🚀 CoRead 冷启动开始\n')
-
-  const shelf = await fetchShelf()
-  console.log(`  书架共 ${shelf.length} 本书\n`)
-
-  const notebooks = await fetchAllNotebooks()
+  const client = createModelClient(process.env)
+  const key = process.env.WEREAD_API_KEY?.trim()
+  if (!key) throw new WeReadError('请设置 WEREAD_API_KEY 环境变量。')
+  let upgradeAvailable = false
+  const callGateway = params => wereadCall(key, params, () => { upgradeAvailable = true })
+  console.log('📚 拉取微信读书书架…')
+  const shelf = readingRows((await callGateway({ api_name: '/shelf/sync' })).books)
+  console.log('📝 拉取笔记本列表…')
+  const notebooks = await fetchAllNotebooks(callGateway)
 
   // 按笔记数排序，拉取 top 20 本书的划线
   const topBooks = notebooks
     .sort((a, b) => (b.noteCount + b.reviewCount) - (a.noteCount + a.reviewCount))
     .slice(0, 20)
 
-  console.log('\n📖 拉取 top 20 本书的划线样本...')
+  console.log('📖 拉取划线样本…')
   const allHighlights = []
+  const skipped = new Set()
   for (const nb of topBooks) {
     const bookId = nb.bookId
     const title = nb.book?.title || bookId
-    const marks = await fetchBookmarks(bookId)
-    marks.forEach(m => allHighlights.push({ bookTitle: title, markText: m.markText }))
-    process.stdout.write('.')
+    try {
+      const data = await callGateway({ api_name: '/book/bookmarklist', bookId })
+      for (const mark of readingRows(data.updated)) allHighlights.push({ bookTitle: title, markText: mark.markText })
+    } catch (error) {
+      if (!(error instanceof WeReadError) || error.status === 426) throw error
+      skipped.add(error.message)
+      if (error.status === 429) break
+    }
     await new Promise(r => setTimeout(r, 150))
   }
-  console.log(`\n  → 共 ${allHighlights.length} 条划线样本\n`)
+  if (skipped.size) console.warn(`部分划线样本未能读取，继续使用已取得的数据。${[...skipped].join(' ')}`)
 
-  const profileContent = await distillProfile(shelf, notebooks, allHighlights)
-
-  const profilePath = path.join(AGENT_DIR, 'profile.md')
-  fs.writeFileSync(profilePath, profileContent + `\n\n---\n_冷启动于 ${new Date().toISOString().slice(0,10)}_\n`)
-
-  console.log('\n✅ profile.md 已生成：', profilePath)
-  console.log('\n冷启动完成！现在可以打开 agent/ 目录开始共读会话了。\n')
+  console.log('🤖 正在生成阅读画像…')
+  const profileContent = await distillProfile(client, shelf, notebooks, allHighlights)
+  const profile = fileURLToPath(new URL('../profile.md', import.meta.url))
+  const temporary = `${profile}.${randomUUID()}.tmp`
+  try {
+    const dated = `${profileContent}\n\n---\n_冷启动于 ${new Date().toISOString().slice(0, 10)}_\n`
+    fs.writeFileSync(temporary, dated, { mode: 0o600, flag: 'wx' })
+    fs.renameSync(temporary, profile)
+  } catch {
+    try { fs.rmSync(temporary, { force: true }) } catch { /* best-effort cleanup */ }
+    console.error('❌ 无法写入 agent/profile.md，请检查目录权限和磁盘空间。')
+    process.exitCode = 1
+    return
+  }
+  console.log('✅ 阅读画像已保存到 agent/profile.md。')
+  if (upgradeAvailable) console.warn(GATEWAY_UPGRADE_NOTICE)
 }
 
-main().catch(e => { console.error('❌', e.message); process.exit(1) })
+main().catch(error => {
+  console.error(`❌ ${error instanceof WeReadError ? error.message : modelDiagnostic(error)}`)
+  process.exitCode = 1
+})

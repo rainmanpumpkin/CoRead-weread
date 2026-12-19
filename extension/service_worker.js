@@ -2,6 +2,8 @@ const RECEIVER = 'http://127.0.0.1:7239'
 const READER_ORIGIN = 'https://weread.qq.com'
 const sidebarUrl = chrome.runtime.getURL('sidebar.html')
 let occasionalNotes
+let settingsRead
+let settingsWrite = Promise.resolve()
 let captureWrite = Promise.resolve()
 
 function captureKey(windowId) { return `characterReferences:${windowId}` }
@@ -37,7 +39,7 @@ async function request(path, body) {
   const { authToken } = await chrome.storage.local.get('authToken')
   const headers = { 'X-CoRead-Client': 'extension' }
   if (authToken) headers['X-CoRead-Token'] = authToken
-  const options = { headers, signal: AbortSignal.timeout(3_000), credentials: 'omit' }
+  const options = { headers, signal: AbortSignal.timeout(3_000), credentials: 'omit', redirect: 'error' }
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json'
     options.method = 'POST'
@@ -69,19 +71,27 @@ async function handleMessage(message, sender) {
     if (message.action === 'state') {
       const reader = await readingTab(message.windowId)
       const bookId = reader?.bookId || ''
-      const context = await readingContext(reader)
-      const state = await request(`/state?bookId=${encodeURIComponent(bookId)}`)
-      return { ...state, bookId, readerReady: Boolean(context) }
+      const query = new URLSearchParams({ bookId })
+      if (typeof message.historyRevision === 'string') {
+        query.set('historyRevision', message.historyBookId === bookId ? message.historyRevision : '')
+      }
+      const [context, state] = await Promise.all([readingContext(reader), request(`/state?${query}`)])
+      return { ...state, bookId, readerReady: Boolean(context), readerTabId: reader?.tab.id }
     }
     if (message.action === 'reloadReader') {
       const reader = await readingTab(message.windowId)
-      if (reader) await chrome.tabs.reload(reader.tab.id)
-      return Boolean(reader)
+      if (!reader || reader.tab.id !== message.readerTabId || reader.bookId !== message.bookId) return false
+      await chrome.tabs.reload(reader.tab.id)
+      return true
     }
     if (message.action === 'settings') {
-      const result = await request('/settings', { enabled: message.enabled })
-      occasionalNotes = message.enabled
-      return result
+      const write = settingsWrite.then(async () => {
+        const result = await request('/settings', { enabled: message.enabled })
+        occasionalNotes = message.enabled
+        return result
+      })
+      settingsWrite = write.catch(() => {})
+      return write
     }
     if (message.action === 'characters') return request('/characters')
     if (message.action === 'characterCaptures') return { entries: await captures(message.windowId) }
@@ -127,7 +137,13 @@ async function handleMessage(message, sender) {
     return { count: result.entries.length, limit: !result.changed && result.entries.length >= 4 && !result.entries.some(matches) }
   }
   if (message.action === 'reading') {
-    if (occasionalNotes === undefined) occasionalNotes = (await request('/settings')).enabled
+    if (occasionalNotes === undefined) {
+      settingsRead ??= request('/settings').then(settings => {
+        // A completed toggle is newer than this cold-start read.
+        occasionalNotes ??= settings.enabled
+      }).finally(() => { settingsRead = undefined })
+      await settingsRead
+    }
     if (!occasionalNotes) return { ignored: true }
     const [window, tab] = await Promise.all([
       chrome.windows.get(sender.tab.windowId),

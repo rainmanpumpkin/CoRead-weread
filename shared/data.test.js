@@ -4,7 +4,7 @@ import { mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
-import { appendJsonl, baseBookId, readJsonl, validBookId, writeJson } from './data.js'
+import { appendJsonl, baseBookId, chapterKey, indexLog, readJsonl, validBookId, writeJson } from './data.js'
 
 test('normalizing WeRead suffixes preserves a nonempty, stable book key', () => {
   for (let n = 0; n < 160; n++) {
@@ -66,6 +66,7 @@ test('incremental jsonl reads always equal a full re-parse across appends, inval
   for (let seed = 1; seed <= 25; seed++) {
     const random = seeded(seed)
     const file = path.join(dir, `log-${seed}.jsonl`)
+    const getIndex = indexLog(file, (index, row) => index.set(row.id, row))
     let next = 0
     for (let step = 0; step < 40; step++) {
       const roll = random()
@@ -92,7 +93,9 @@ test('incremental jsonl reads always equal a full re-parse across appends, inval
       } else {
         for (let count = 1 + Math.floor(random() * 3); count > 0; count--) appendJsonl(file, sampleRow(next++, random))
       }
-      assert.deepEqual(readJsonl(file), fullParse(file), `seed ${seed} step ${step}`)
+      const expected = fullParse(file)
+      assert.deepEqual(readJsonl(file), expected, `seed ${seed} step ${step}`)
+      assert.deepEqual(getIndex(), new Map(expected.map(row => [row.id, row])))
     }
   }
 })
@@ -121,4 +124,17 @@ test('a same-size in-place change is detected through the file timestamps', asyn
   await new Promise(resolve => setTimeout(resolve, 5))
   await writeFile(file, '{"v":2}\n')
   assert.deepEqual(readJsonl(file), [{ v: 2 }])
+})
+
+test('counterexamples: chapter titles can collide and growing rewrites can keep an old prefix', async t => {
+  for (const chapter of ['序', '前言', 'Epilogue']) {
+    assert.equal(chapterKey({ chapter, chapterUid: '101' }), chapterKey({ chapter, chapterUid: '102' }))
+  }
+  const dir = await mkdtemp(path.join(tmpdir(), 'coread-jsonl-prefix-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'log.jsonl')
+  await writeFile(file, '{"v":1}\n')
+  assert.deepEqual(readJsonl(file), [{ v: 1 }])
+  await writeFile(file, '{"v":2}\n{"v":3}\n')
+  assert.notDeepEqual(readJsonl(file), fullParse(file))
 })

@@ -70,3 +70,13 @@ test('note eligibility matches timing boundaries for any active companion', () =
     }
   }
 })
+
+test('same-titled chapters cannot share a note when their UIDs disagree or one UID is unknown', () => {
+  for (const chapter of ['序', '前言', 'Epilogue', '']) {
+    for (const sharedUid of ['', '101', '102']) for (const readingUid of ['', '101', '102']) {
+      const entry = { ...passage, chapter, chapterUid: sharedUid }
+      const active = { ...reading, chapter, chapterUid: readingUid }
+      assert.equal(eligiblePassage({ ...state, annotations: [entry], reading: active }), sharedUid === readingUid ? entry : null)
+    }
+  }
+})

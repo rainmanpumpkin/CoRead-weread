@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
+import { recall } from './recall.js'
 
 test('cross-book recall excludes the current book by base ID or legacy title', async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'coread-recall-'))
@@ -27,5 +28,22 @@ test('cross-book recall excludes the current book by base ID or legacy title', a
     })
     assert.match(stdout, /KEPT/u)
     assert.doesNotMatch(stdout, /(?:BASE|SUFFIX|TITLE)_ONLY/u)
+  }
+})
+
+test('bounded recall agrees with a stable full ranking, including ties and repeated query words', () => {
+  const words = ['凭证', '信任', '交换', '选择']
+  for (let seed = 1; seed <= 48; seed++) {
+    let state = seed
+    const next = () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0) >>> 12
+    const rows = Array.from({ length: 40 }, (_, index) => ({ bookId: `book-${index % 4}`,
+      row: { bookTitle: `书 ${index}`, chapter: '序', takeaway: `${words.filter(() => next() % 2).join(' ')} #${index}` } }))
+    const query = Array.from({ length: 1 + next() % 6 }, () => words[next() % words.length])
+    const excluded = `book-${next() % 4}`
+    const expected = rows.filter(entry => entry.bookId !== excluded).map(({ row }) => ({ row,
+      score: query.reduce((count, keyword) => count + Number(row.takeaway.includes(keyword)), 0) }))
+      .filter(entry => entry.score > 0).sort((left, right) => right.score - left.score).slice(0, 3)
+      .map(({ row }) => `《${row.bookTitle}》·${row.chapter}：${row.takeaway}`)
+    assert.deepEqual(recall(query.join(' '), { bookId: excluded }, { recallRows: () => rows }), expected, `seed ${seed}`)
   }
 })

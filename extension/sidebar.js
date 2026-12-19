@@ -2,6 +2,7 @@ import { characterEditor } from './characters.js'
 
 const messages = document.getElementById('messages')
 const status = document.getElementById('status')
+const replyStatus = document.getElementById('reply-status')
 const reloadReader = document.getElementById('reload-reader')
 const feedback = document.getElementById('feedback')
 const input = document.getElementById('input')
@@ -21,7 +22,11 @@ extensionVersion.textContent = `当前扩展 v${chrome.runtime.getManifest().ver
 
 let windowId
 let bookId
-let renderedKeys = ''
+let readerTabId
+let seenMessageKeys
+let reloadTarget
+const renderedRows = new Map()
+let historyRevision = ''
 let refreshing = false
 let refreshAgain = false
 let settingsPending = false
@@ -29,6 +34,48 @@ const drafts = new Map()
 let requestVersion = 0
 let character
 let avatarLoaded = false
+let staleWorker = false
+let needsPairing = false
+let pairingAttempt = false
+// Intent order includes the file read, before a token reaches storage.
+let tokenSubmission = 0
+let tokenWrite = Promise.resolve()
+
+function showStatus(text) {
+  if (status.textContent !== text) status.textContent = text
+}
+
+function clearReplyStatus() {
+  seenMessageKeys = undefined
+  if (replyStatus.textContent) replyStatus.textContent = ''
+}
+
+function announceReplies(items) {
+  if (!seenMessageKeys) {
+    // The first snapshot in a view is history, even when it reuses the current rows.
+    seenMessageKeys = new Set(renderedRows.keys())
+    return
+  }
+  if (!items) return
+  const updates = []
+  for (const message of items) {
+    if (seenMessageKeys.has(message.key)) continue
+    seenMessageKeys.add(message.key)
+    if (message.role !== 'assistant' || message.kind === 'note') continue
+    const label = message.kind === 'error' ? '回复失败。' : `${message.characterName || '共读搭子'}：`
+    updates.push(`${label}${message.content}`)
+  }
+  if (updates.length) replyStatus.textContent = updates.join('\n')
+}
+
+function showPairingError() {
+  showStatus('需要配对令牌')
+  pairing.hidden = false
+  if (needsPairing) return
+  needsPairing = true
+  pairing.open = true
+  if (document.activeElement === document.body) pairingToken.focus()
+}
 
 async function request(action, data = {}) {
   const reply = await chrome.runtime.sendMessage({ action, windowId, ...data })
@@ -70,126 +117,208 @@ function paragraph(text, className = '') {
   return element
 }
 
+function messageRow(targetBook, message, action, control) {
+  const article = document.createElement('article')
+  article.className = message.kind === 'note' ? 'note' : message.role
+  if (message.role === 'annotation') {
+    article.append(paragraph(message.content, 'muted'), paragraph(message.selectedText))
+    if (message.userNote) article.append(paragraph(message.userNote, 'muted'))
+    return { article }
+  }
+
+  if (message.role === 'assistant') {
+    const name = message.characterName || '共读搭子'
+    const meta = document.createElement('div')
+    meta.className = 'reply-meta'
+    meta.append(paragraph(message.kind === 'note' ? `${name} · 页边留言` : name, 'muted'))
+    if (action === 'memory') {
+      if (!control) {
+        control = document.createElement('button')
+        control.type = 'button'
+        control.className = 'plain'
+        control.textContent = '提炼记忆'
+        control.addEventListener('click', () => editCharacter({ bookId: targetBook,
+          requestId: message.requestId, characterId: message.characterId || 'default' }))
+      }
+      meta.append(control)
+    }
+    article.append(meta)
+  }
+  article.append(paragraph(message.content))
+  if (action === 'retry') {
+    control ??= retryButton(targetBook, message.requestId)
+    article.append(control)
+  }
+  return { article, control }
+}
+
+function retryButton(targetBook, requestId) {
+  const button = document.createElement('button')
+  button.type = 'button'
+  button.textContent = '重试'
+  button.setAttribute('aria-label', '重试发送这条消息')
+  button.addEventListener('click', async () => {
+    if (button.getAttribute('aria-disabled') === 'true') return
+    button.setAttribute('aria-disabled', 'true')
+    button.setAttribute('aria-busy', 'true')
+    button.textContent = '重试中…'
+    try {
+      await request('retry', { requestId, bookId: targetBook })
+      if (bookId === targetBook && button.isConnected) feedback.textContent = ''
+      refresh()
+    } catch {
+      if (bookId === targetBook && button.isConnected) feedback.textContent = '重试失败，请确认共读助手已启动'
+      button.removeAttribute('aria-disabled')
+      button.removeAttribute('aria-busy')
+      button.textContent = '重试'
+    }
+  })
+  return button
+}
+
 function render(state) {
-  const keys = JSON.stringify([state.bookId, ...state.messages.map(message => message.key)])
-  if (keys === renderedKeys) return
   const changedBook = bookId !== state.bookId
   const atBottom = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 28
-  const last = state.messages.at(-1)
-  const originals = new Map(state.messages.filter(message => message.role !== 'assistant').map(message => [message.requestId, message]))
-  const retried = new Set(state.messages.map(message => message.retryOf).filter(Boolean))
-  renderedKeys = keys
-  if (changedBook && bookId !== undefined) {
-    drafts.set(bookId, { ...drafts.get(bookId), text: input.value })
-    input.value = drafts.get(state.bookId)?.text || ''
-    feedback.textContent = drafts.get(state.bookId)?.error || ''
+  const focused = document.activeElement
+  const hadTranscriptFocus = messages.contains(focused)
+  if (changedBook) {
+    if (bookId !== undefined) {
+      drafts.set(bookId, { ...drafts.get(bookId), text: input.value })
+      input.value = drafts.get(state.bookId)?.text || ''
+      feedback.textContent = drafts.get(state.bookId)?.error || ''
+    }
+    bookId = state.bookId
+    renderedRows.clear()
+    messages.replaceChildren()
   }
-  bookId = state.bookId
-  messages.replaceChildren()
+  const last = state.messages.at(-1)
   if (!last) {
-    messages.append(paragraph(bookId ? '选一段想聊的话，点「共读」。也可以在这里直接说说你的感受。' : '打开微信读书网页版，开始共读。', 'empty'))
+    if (changedBook || renderedRows.size) {
+      renderedRows.clear()
+      messages.replaceChildren(paragraph(bookId ? '选一段想聊的话，点「共读」。也可以在这里直接说说你的感受。' : '打开微信读书网页版，开始共读。', 'empty'))
+      if (hadTranscriptFocus && !focused.isConnected) messages.focus({ preventScroll: true })
+    }
     return
   }
-  for (const message of state.messages) {
-    const article = document.createElement('article')
-    article.className = message.kind === 'note' ? 'note' : message.role
-    if (message.role === 'annotation') {
-      article.append(paragraph(message.content, 'muted'), paragraph(message.selectedText))
-      if (message.userNote) article.append(paragraph(message.userNote, 'muted'))
-    } else {
-      const original = originals.get(message.requestId)
-      if (message.role === 'assistant') {
-        const name = message.characterName || '共读搭子'
-        const meta = document.createElement('div')
-        meta.className = 'reply-meta'
-        meta.append(paragraph(message.kind === 'note' ? `${name} · 页边留言` : name, 'muted'))
-        if (!message.kind && (original?.userNote || original?.role === 'user')) {
-          const remember = document.createElement('button')
-          remember.type = 'button'
-          remember.className = 'plain'
-          remember.textContent = '提炼记忆'
-          remember.addEventListener('click', () => editCharacter({ bookId: state.bookId,
-            requestId: message.requestId, characterId: message.characterId || 'default' }))
-          meta.append(remember)
-        }
-        article.append(meta)
-      }
-      article.append(paragraph(message.content))
-      if (message.kind === 'error' && message.requestId && !retried.has(message.requestId)) {
-        if (originals.has(message.requestId)) {
-          const retry = document.createElement('button')
-          retry.type = 'button'
-          retry.textContent = '重试'
-          retry.setAttribute('aria-label', '重试发送这条消息')
-          retry.addEventListener('click', async () => {
-            if (retry.disabled) return
-            retry.disabled = true
-            retry.setAttribute('aria-busy', 'true')
-            retry.textContent = '重试中…'
-            try {
-              await request('retry', { requestId: message.requestId, bookId })
-              feedback.textContent = ''
-              refresh()
-            } catch {
-              feedback.textContent = '重试失败，请确认共读助手已启动'
-              retry.disabled = false
-              retry.removeAttribute('aria-busy')
-              retry.textContent = '重试'
-            }
-          })
-          article.append(retry)
-        }
-      }
-    }
-    messages.append(article)
+  if (!renderedRows.size && !changedBook) messages.replaceChildren()
+  const originals = new Map(state.messages.filter(message => message.role !== 'assistant').map(message => [message.requestId, message]))
+  const retried = new Set(state.messages.map(message => message.retryOf).filter(Boolean))
+  const visible = new Set(state.messages.map(message => message.key))
+  for (const [key, row] of renderedRows) {
+    if (visible.has(key)) continue
+    row.article.remove()
+    renderedRows.delete(key)
   }
-  if (changedBook || (atBottom && last.kind !== 'note')) messages.scrollTop = messages.scrollHeight
+  let next = messages.firstElementChild
+  let focus
+  let changed = changedBook
+  for (const message of state.messages) {
+    const original = originals.get(message.requestId)
+    const remember = message.role === 'assistant' && !message.kind && (original?.userNote || original?.role === 'user')
+    const retry = message.kind === 'error' && message.requestId && original && !retried.has(message.requestId)
+    const action = remember ? 'memory' : retry ? 'retry' : ''
+    const actionKey = action && JSON.stringify([action, message.requestId, message.characterId])
+    const signature = JSON.stringify([message.role, message.kind, message.content, message.selectedText, message.userNote,
+      message.characterName, message.characterId, message.requestId, action])
+    let row = renderedRows.get(message.key)
+    if (row?.signature !== signature) {
+      const control = row?.actionKey === actionKey ? row.control : undefined
+      if (control && control === focused) focus = control
+      const replacement = { ...messageRow(bookId, message, action, control), signature, actionKey }
+      if (row?.article === next) next = next.nextElementSibling
+      row?.article.remove()
+      renderedRows.set(message.key, replacement)
+      row = replacement
+      changed = true
+    }
+    if (row.article !== next) {
+      if (row.control === focused) focus = row.control
+      messages.insertBefore(row.article, next)
+      changed = true
+    }
+    next = row.article.nextElementSibling
+  }
+  if (focus) focus.focus({ preventScroll: true })
+  else if (hadTranscriptFocus && !focused.isConnected) messages.focus({ preventScroll: true })
+  if (changed && (changedBook || (atBottom && last.kind !== 'note'))) messages.scrollTop = messages.scrollHeight
+}
+
+function showReloadReader(target) {
+  reloadTarget = target
+  const hadFocus = document.activeElement === reloadReader
+  reloadReader.hidden = !target
+  if (!target && hadFocus) messages.focus({ preventScroll: true })
 }
 
 async function refresh() {
+  if (staleWorker) return
   if (refreshing) { refreshAgain = true; return }
   refreshing = true
   const version = requestVersion
+  const historyBookId = bookId
+  const requestedRevision = historyRevision
   try {
-    const state = await request('state')
-    if (version !== requestVersion) return
-    if (feedback.textContent.startsWith('配对令牌已保存')) feedback.textContent = ''
+    const state = await request('state', { historyBookId, historyRevision: requestedRevision })
+    if (staleWorker || version !== requestVersion) return
+    if (!Array.isArray(state.messages) && !(state.historyUnchanged === true && requestedRevision &&
+      state.historyRevision === requestedRevision && state.bookId === historyBookId)) {
+      throw new Error('Missing conversation history')
+    }
+    if (pairingAttempt) feedback.textContent = ''
+    pairingAttempt = false
+    needsPairing = false
+    const pairingHadFocus = pairing.contains(document.activeElement)
+    pairing.hidden = true
+    if (pairingHadFocus) messages.focus({ preventScroll: true })
     const stale = Boolean(state.bookId) && state.readerReady === false
     let text = { ready: '已连接', working: '正在回复…', offline: '请启动共读助手' }[state.agent] || '正在连接…'
     if (stale && state.agent === 'ready') text = '选段前请刷新阅读页'
-    if (status.textContent !== text) status.textContent = text
-    reloadReader.hidden = !stale
+    showStatus(text)
+    const { bookId: readerBookId, readerTabId: nextTabId } = state
+    if (readerBookId !== bookId || nextTabId !== readerTabId) clearReplyStatus()
+    readerTabId = nextTabId
+    showReloadReader(stale && Number.isInteger(readerTabId) ? { bookId: readerBookId, readerTabId } : null)
     if (!settingsPending) {
       notes.disabled = false
       notes.checked = state.enabled
     }
     setCharacter(state.character)
-    render(state)
+    if (Array.isArray(state.messages)) render(state)
+    announceReplies(state.messages)
+    historyRevision = state.historyRevision || ''
     if (!avatarLoaded && character) {
       const requested = character
       const profile = await request('character', { id: requested.id }).catch(() => null)
-      if (character === requested && profile?.revision === requested.revision) {
+      if (version === requestVersion && character === requested && profile?.revision === requested.revision) {
         avatarLoaded = true
         showAvatar(profile.avatar)
       }
     }
   } catch (error) {
+    if (staleWorker || version !== requestVersion) return
+    historyRevision = ''
+    clearReplyStatus()
     if (error?.status === 401) {
-      status.textContent = '需要配对令牌'
-      if (pairing.hidden) {
-        pairing.hidden = false
-        pairing.open = true
-        pairingToken.focus()
-      }
+      showPairingError()
+      if (pairingAttempt) feedback.textContent = '配对令牌无效，请重新粘贴或选择令牌文件。'
     } else {
-      status.textContent = '未连接，请先启动共读助手'
+      pairing.hidden = false
+      showStatus(error?.status ? `接收端返回错误（HTTP ${error.status}）` : '无法连接本机接收端')
+      if (pairingAttempt) feedback.textContent = '令牌已保存，接收端暂时无法连接。'
     }
+    pairingAttempt = false
     notes.disabled = true
-    reloadReader.hidden = true
+    showReloadReader(null)
   } finally {
     refreshing = false
     if (refreshAgain) { refreshAgain = false; refresh() }
   }
+}
+
+function readerChanged() {
+  clearReplyStatus()
+  requestVersion++
+  refresh()
 }
 
 async function submit(event) {
@@ -222,7 +351,7 @@ async function submit(event) {
   } catch (error) {
     const text = error?.status === 401 ? '需要配对令牌，请先在上方「连接设置」中粘贴令牌。' : '发送失败，草稿已保留，请再发一次。'
     drafts.get(targetBook).error = text
-    if (error?.status === 401) {
+    if (error?.status === 401 && bookId === targetBook) {
       pairing.hidden = false
       pairing.open = true
     }
@@ -232,34 +361,53 @@ async function submit(event) {
     send.disabled = false
     send.removeAttribute('aria-busy')
     send.textContent = '发送'
-    input.focus()
+    if (bookId === targetBook && [document.body, input, send].includes(document.activeElement)) input.focus()
   }
 }
 
 document.getElementById('chat').addEventListener('submit', submit)
-const cleanToken = value => value.replace(/[\s\u200b-\u200d\ufeff"'`]/gu, '')
-async function saveToken(raw) {
-  const value = cleanToken(raw || '')
+async function saveToken(read) {
+  const submission = ++tokenSubmission
+  let raw
+  try { raw = await read() }
+  catch {
+    if (submission === tokenSubmission) feedback.textContent = '无法读取令牌文件，请重试。'
+    return
+  }
+  if (submission !== tokenSubmission) return
+  const value = (raw || '').trim()
   if (!value) {
     feedback.textContent = '请先粘贴配对令牌，或选择 .auth-token 文件。'
     pairingToken.focus()
     return
   }
-  await chrome.storage.local.set({ authToken: value })
-  pairingToken.value = ''
-  pairing.hidden = true
-  feedback.textContent = '配对令牌已保存，正在重新连接…'
+  const write = tokenWrite.then(() => {
+    if (submission === tokenSubmission) return chrome.storage.local.set({ authToken: value })
+  })
+  tokenWrite = write.catch(() => {})
+  try { await write }
+  catch {
+    if (submission === tokenSubmission) feedback.textContent = '未能保存令牌，请重试。'
+    return
+  }
+  if (submission !== tokenSubmission) return
+    pairingToken.value = ''
+    pairingAttempt = true
+    historyRevision = ''
+    clearReplyStatus()
+    feedback.textContent = '配对令牌已保存，正在重新连接…'
+  requestVersion++
   refresh()
 }
 pairingForm.addEventListener('submit', async event => {
   event.preventDefault()
-  await saveToken(pairingToken.value)
+  await saveToken(() => pairingToken.value)
 })
 pairingFileButton.addEventListener('click', () => pairingFile.click())
 pairingFile.addEventListener('change', async () => {
   const file = pairingFile.files?.[0]
   pairingFile.value = ''
-  if (file) await saveToken(await file.text())
+  if (file) await saveToken(() => file.text())
 })
 input.addEventListener('keydown', event => {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
@@ -268,17 +416,20 @@ input.addEventListener('keydown', event => {
   }
 })
 reloadReader.addEventListener('click', async () => {
-  if (reloadReader.disabled) return
-  reloadReader.disabled = true
+  if (!reloadTarget || reloadReader.getAttribute('aria-disabled') === 'true') return
+  const target = reloadTarget
+  reloadReader.setAttribute('aria-disabled', 'true')
   reloadReader.setAttribute('aria-busy', 'true')
   reloadReader.textContent = '正在刷新…'
+  let text
   try {
-    await request('reloadReader')
-    feedback.textContent = '已刷新阅读页。'
+    await request('reloadReader', target)
+    text = '已请求刷新阅读页。'
   } catch {
-    feedback.textContent = '未能刷新，请手动刷新阅读页。'
+    text = '未能刷新，请回到原阅读页重试，或手动刷新阅读页。'
   } finally {
-    reloadReader.disabled = false
+    if (reloadTarget?.readerTabId === target.readerTabId && reloadTarget.bookId === target.bookId) feedback.textContent = text
+    reloadReader.removeAttribute('aria-disabled')
     reloadReader.removeAttribute('aria-busy')
     reloadReader.textContent = '刷新阅读页'
     refresh()
@@ -302,18 +453,32 @@ notes.addEventListener('change', async () => {
   }
 })
 
-chrome.windows.getCurrent().then(window => {
-  windowId = window.id
-  refresh()
-  setInterval(refresh, 1_000)
-})
-
 // A changed sidebar file can load while Chrome still runs the previous
 // background worker, which silently lacks the token header. Ask the worker
 // whether it is the new one; if not, say so instead of showing a bare 401.
-chrome.runtime.sendMessage({ action: 'version' }).then(reply => {
-  if (reply?.ok && reply.data?.token === true) return
-  status.textContent = '请重新加载扩展'
-  feedback.textContent = '扩展已在磁盘上更新，请在 chrome://extensions 重新加载 CoRead。'
-  pairing.hidden = false
-}).catch(() => {})
+async function start() {
+  const [window, reply] = await Promise.all([
+    chrome.windows.getCurrent(), chrome.runtime.sendMessage({ action: 'version' }).catch(() => null),
+  ])
+  windowId = window.id
+  staleWorker = !reply?.ok || reply.data?.token !== true
+  if (staleWorker) {
+    status.textContent = '请重新加载扩展'
+    feedback.textContent = '请在 chrome://extensions 重新加载 CoRead。'
+    return
+  }
+  chrome.tabs.onActivated.addListener(info => {
+    if (info.windowId === windowId) readerChanged()
+  })
+  chrome.tabs.onUpdated.addListener((_tabId, change, tab) => {
+    if (tab.windowId !== windowId || !tab.active || (!change.url && change.status !== 'loading')) return
+    // Chapter links can change the fragment without leaving the book.
+    const readerUrl = `https://weread.qq.com/web/reader/${bookId}`
+    const page = change.url?.split(/[?#]/u, 1)[0]
+    if (change.status === 'loading' || !bookId || (page !== readerUrl && page !== `${readerUrl}/`)) readerChanged()
+  })
+  refresh()
+  setInterval(refresh, 1_000)
+}
+
+start()

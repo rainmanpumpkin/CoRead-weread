@@ -7,6 +7,7 @@ let lastScroll = -1
 let readingTimer
 let popup
 let pendingCopy
+let selectionRevision = 0
 
 function readingContext() {
   const chapter = [...document.querySelectorAll([
@@ -17,6 +18,11 @@ function readingContext() {
     chapter: chapter?.textContent.trim() || '',
     chapterUid: location.hash.slice(1),
   }
+}
+
+function selectionView() {
+  const context = readingContext()
+  return { context, key: JSON.stringify([selectionRevision, location.pathname, context.chapterUid, context.chapter]) }
 }
 
 async function sendMessage(message) {
@@ -52,7 +58,13 @@ function readingChanged() {
 
 document.addEventListener('visibilitychange', postReading)
 window.addEventListener('hashchange', readingChanged)
+window.navigation?.addEventListener('currententrychange', event => {
+  if (!event.from?.url) return
+  const before = new URL(event.from.url)
+  if (before.pathname !== location.pathname || before.hash !== location.hash) selectionRevision++
+})
 window.addEventListener('pagehide', () => {
+  selectionRevision++
   void sendMessage({ action: 'reading', data: { active: false } })
 })
 document.addEventListener('click', event => {
@@ -76,9 +88,9 @@ function removePopup() {
   popup = null
 }
 
-function showAnnotationPopup(anchor, selectedText) {
+function showAnnotationPopup(anchor, selectedText, view) {
   removePopup()
-  const context = readingContext()
+  const { context } = view
   const id = crypto.randomUUID()
   const panel = document.createElement('div')
   popup = panel
@@ -105,11 +117,25 @@ function showAnnotationPopup(anchor, selectedText) {
   const note = panel.querySelector('textarea')
   const status = panel.querySelector('[role="status"]')
   const [capture, cancel, send] = panel.querySelectorAll('button')
-  cancel.addEventListener('click', removePopup)
+  function stillSelected() {
+    if (view.key === selectionView().key) return true
+    status.textContent = '阅读位置已切换，请重新选段。'
+    capture.disabled = send.disabled = true
+    return false
+  }
+  function cancelPopup() {
+    removePopup()
+    if (anchor.isConnected && anchor.getClientRects().length) anchor.focus()
+  }
+  cancel.addEventListener('click', cancelPopup)
   panel.addEventListener('keydown', event => {
-    if (event.key === 'Escape') removePopup()
+    if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return
+    event.preventDefault()
+    event.stopPropagation()
+    cancelPopup()
   })
   capture.addEventListener('click', async () => {
+    if (!stillSelected()) return
     capture.disabled = send.disabled = true
     const reply = await sendMessage({ action: 'captureCharacterReference', data: { ...context, selectedText } })
     capture.disabled = send.disabled = false
@@ -118,6 +144,7 @@ function showAnnotationPopup(anchor, selectedText) {
     if (reply?.ok && !reply.data.limit) capture.disabled = true
   })
   send.addEventListener('click', async () => {
+    if (!stillSelected()) return
     void sendMessage({ action: 'openPanel' })
     send.disabled = true
     note.readOnly = true
@@ -128,7 +155,8 @@ function showAnnotationPopup(anchor, selectedText) {
       if (popup === panel) removePopup()
       return
     }
-    status.textContent = globalThis.chrome?.runtime?.id ? '发送失败，请确认 CoRead 已启动后重试' : reloadHint
+    if (reply?.status === 401) status.textContent = '请在侧栏的「连接设置」完成配对，再回到这里发送。选段和想法已保留。'
+    else status.textContent = globalThis.chrome?.runtime?.id ? '发送失败，请确认 CoRead 已启动后重试' : reloadHint
     send.disabled = false
     note.readOnly = false
   })
@@ -138,21 +166,24 @@ function showAnnotationPopup(anchor, selectedText) {
 
 window.addEventListener('message', event => {
   if (event.source !== window || event.origin !== location.origin || event.data?.type !== 'coread:selection') return
-  if (typeof event.data.text === 'string') pendingCopy?.(event.data.text)
+  if (pendingCopy && event.data.requestId === pendingCopy.id && typeof event.data.text === 'string') {
+    pendingCopy.finish(event.data.text)
+  }
 })
 
 function captureSelection() {
   const selected = document.getSelection()?.toString().trim()
   if (selected) return Promise.resolve(selected)
   return new Promise(resolve => {
-    const done = text => {
+    const id = crypto.randomUUID()
+    const finish = text => {
       clearTimeout(timeout)
       pendingCopy = null
       resolve(text.trim())
     }
-    const timeout = setTimeout(() => done(''), 300)
-    pendingCopy = done
-    window.dispatchEvent(new Event('coread:copy-selection'))
+    const timeout = setTimeout(() => finish(''), 300)
+    pendingCopy = { id, finish }
+    window.dispatchEvent(new CustomEvent('coread:copy-selection', { detail: id }))
   })
 }
 
@@ -169,8 +200,9 @@ function addPassageButton() {
   button.addEventListener('click', async event => {
     event.stopPropagation()
     if (pendingCopy) return
+    const view = selectionView()
     const selectedText = await captureSelection()
-    if (selectedText) showAnnotationPopup(button, selectedText.slice(0, 4_000))
+    if (selectedText && view.key === selectionView().key) showAnnotationPopup(button, selectedText.slice(0, 4_000), view)
     else {
       button.textContent = '请重新选段'
       setTimeout(() => { button.textContent = '共读' }, 2_000)

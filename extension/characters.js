@@ -1,4 +1,17 @@
 const get = id => document.getElementById(id)
+function waitForPoll(signal) {
+  return new Promise(resolve => {
+    const timer = setTimeout(finish, 700)
+    function finish() {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    if (signal.aborted) finish()
+    else signal.addEventListener('abort', finish, { once: true })
+  })
+}
+
 const referenceNotices = {
   'link-failed': '有链接读不到。可以贴相关摘录再试。',
   'lookup-failed': '暂时无法查找公开资料。可以加链接或摘录。',
@@ -30,9 +43,10 @@ export function characterEditor(request, onUse, windowId) {
   const toggleReferences = get('toggle-references')
   let roster, profile, avatar, creationId, resolvedSource
   let captures = []
+  let capturesVersion = 0
   let usedCaptureIds = []
   let baseline = ''
-  let session = 0
+  let session
   let busy = false
   let saving = false
   let returnFocus
@@ -147,14 +161,14 @@ export function characterEditor(request, onUse, windowId) {
   }
 
   async function run(label, task, failure, write = false) {
-    const opened = session
-    const current = () => dialog.open && session === opened
+    const signal = session.signal
+    const current = () => dialog.open && !signal.aborted
     busy = true
     saving = write
     notice.textContent = label
     updateControls()
     try {
-      await task(current)
+      await task(current, signal)
     } catch (error) {
       if (current()) notice.textContent = error.status === 409 ? '这个角色已在另一处修改。请保留草稿中的文字，重新打开后再保存。' : failure
     } finally {
@@ -165,38 +179,42 @@ export function characterEditor(request, onUse, windowId) {
     }
   }
 
-  async function result(job, current) {
+  async function result(job, signal) {
+    if (signal.aborted) return
     const { id } = await request('characterJob', { job })
     const deadline = Date.now() + 90_000
     let failures = 0
-    while (current() && Date.now() < deadline) {
+    while (!signal.aborted && Date.now() < deadline) {
       let reply
       try {
         reply = await request('characterResult', { id })
         failures = 0
       } catch (error) {
+        if (signal.aborted) return
         if (++failures >= 3) throw error
-        await new Promise(resolve => setTimeout(resolve, 700))
+        await waitForPoll(signal)
         continue
       }
+      if (signal.aborted) return
       if (reply.error) throw new Error('Character request failed')
       if (!reply.pending) return reply
-      await new Promise(resolve => setTimeout(resolve, 700))
+      await waitForPoll(signal)
     }
-    throw new Error('Character request expired')
+    if (!signal.aborted) throw new Error('Character request expired')
   }
 
   function open(memory) {
     if (dialog.open) return
     returnFocus = document.activeElement
-    session++
+    session = new AbortController()
     roster = profile = null
     list.replaceChildren()
     get('preview-passage').value = ''
     dialog.showModal()
     get('companion').setAttribute('aria-expanded', 'true')
-    run('正在读取角色…', async current => {
+    run('正在读取角色…', async (current, signal) => {
       const saved = await request('characters')
+      if (!current()) return
       const selected = await request('character', { id: memory?.characterId || saved.activeId })
       if (!current()) return
       roster = saved
@@ -208,7 +226,7 @@ export function characterEditor(request, onUse, windowId) {
       get('tune-section').open = get('memory-section').open = true
       get('memory-section').scrollIntoView({ block: 'nearest' })
       notice.textContent = '正在提炼记忆…'
-      const reply = await result({ ...memory, kind: 'memory' }, current)
+      const reply = await result({ ...memory, kind: 'memory' }, signal)
       if (!current()) return
       notice.textContent = reply.content ? '确认后加入记忆，再点保存。' : '这轮对话没有值得长期保留的记忆。'
       get('memory-draft').value = reply.content.slice(0, 900)
@@ -221,7 +239,7 @@ export function characterEditor(request, onUse, windowId) {
 
   function close() {
     if (saving || !discard()) return
-    session++
+    session.abort()
     dialog.close()
   }
 
@@ -229,6 +247,7 @@ export function characterEditor(request, onUse, windowId) {
   get('close-characters').addEventListener('click', close)
   dialog.addEventListener('cancel', event => { event.preventDefault(); close() })
   dialog.addEventListener('close', () => {
+    if (dialog.open) return
     get('companion').setAttribute('aria-expanded', 'false')
     restoreFocus()
   })
@@ -294,7 +313,7 @@ export function characterEditor(request, onUse, windowId) {
       await request('useCharacter', { id: profile.id })
       roster.activeId = profile.id
       onUse(profile)
-      session++
+      session.abort()
       returnFocus = get('companion')
       dialog.close()
     }, '切换失败，请重试。', true)
@@ -344,12 +363,18 @@ export function characterEditor(request, onUse, windowId) {
       remove.textContent = '移除'
       remove.setAttribute('aria-label', `移除：${text.slice(0, 20)}`)
       remove.addEventListener('click', async () => {
+        if (!dialog.open) return
+        const signal = session.signal
+        const version = ++capturesVersion
         try {
           const { entries } = await request('removeCharacterCaptures', { ids: [id] })
-          showCaptures(entries)
-          toggleReferences.focus()
+          if (!dialog.open || signal.aborted) return
+          if (version === capturesVersion) showCaptures(entries)
+          if ([remove, document.body].includes(document.activeElement)) toggleReferences.focus()
           if (usedCaptureIds.includes(id)) notice.textContent = '已移除。重新生成可更新草稿。'
-        } catch { notice.textContent = '未能移除选段。请重试。' }
+        } catch {
+          if (dialog.open && !signal.aborted) notice.textContent = '未能移除选段。请重试。'
+        }
       })
       item.append(caption, remove)
       return item
@@ -357,13 +382,17 @@ export function characterEditor(request, onUse, windowId) {
   }
 
   async function refreshCaptures(current) {
+    const version = ++capturesVersion
     const { entries } = await request('characterCaptures').catch(() => ({}))
-    if (entries && current()) showCaptures(entries)
+    if (entries && current() && version === capturesVersion) showCaptures(entries)
   }
 
   chrome.storage.onChanged.addListener((changes, area) => {
     const change = changes[`characterReferences:${windowId()}`]
-    if (area === 'session' && change) showCaptures(change.newValue || [])
+    if (area === 'session' && change) {
+      capturesVersion++
+      showCaptures(change.newValue || [])
+    }
   })
 
   function showReferences(draft, { sources = [], choices = [], hasExcerpt, selectedCount = 0, notices = [], voiceFound, subjectKind } = {}) {
@@ -412,9 +441,9 @@ export function characterEditor(request, onUse, windowId) {
       notice.textContent = '输入名字，或加一点灵感。'
       return
     }
-    run('正在写草稿、试听口吻…', async current => {
+    run('正在写草稿、试听口吻…', async (current, signal) => {
       const reply = await result({ kind: 'design', workTitle, sourceUrl: sourceUrl || resolvedSource, reference: reference.value.trim(),
-        brief: preferences, inspirationOnly, name, excerpts: selected.map(entry => entry.text) }, current)
+        brief: preferences, inspirationOnly, name, excerpts: selected.map(entry => entry.text) }, signal)
       if (!current()) return
       const { draft } = reply
       get('design-draft').hidden = !draft?.examples.length
@@ -444,7 +473,7 @@ export function characterEditor(request, onUse, windowId) {
   get('inspiration-draft').addEventListener('click', () => generate('', true))
   for (const field of [work, get('character-name'), reference]) field.addEventListener('input', () => { resolvedSource = '' })
   for (const field of [work, get('character-name')]) field.addEventListener('keydown', event => {
-    if (event.key !== 'Enter' || event.isComposing || !design.open) return
+    if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || !design.open) return
     event.preventDefault()
     generate()
   })
@@ -458,8 +487,8 @@ export function characterEditor(request, onUse, windowId) {
     if (!completeExamples(value)) return
     delete value.avatar
     get('preview-result').textContent = ''
-    run('正在试聊…', async current => {
-      const reply = await result({ kind: 'preview', profile: value, passage }, current)
+    run('正在试聊…', async (current, signal) => {
+      const reply = await result({ kind: 'preview', profile: value, passage }, signal)
       if (!current()) return
       get('preview-result').textContent = reply.content
       get('preview-result').scrollIntoView({ block: 'nearest' })
@@ -474,6 +503,7 @@ export function characterEditor(request, onUse, windowId) {
     const combined = [field.value.trim(), suggestion].filter(Boolean).join('\n')
     if (combined.length > field.maxLength) { notice.textContent = '共读记忆最多 900 字，请先精简。'; return }
     field.value = combined
+    field.focus()
     get('memory-suggestion').hidden = true
     notice.textContent = '已加入，保存后生效。'
     updateControls()

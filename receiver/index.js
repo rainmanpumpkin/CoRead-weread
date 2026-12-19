@@ -4,17 +4,24 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import {
-  AGENT_TIMEOUT_MS, READING_TIMEOUT_MS, appendJsonl, baseBookId, chapterKey, inbox, inboxDir,
-  readJson, readJsonl, validBookId, writeJson,
+  AGENT_TIMEOUT_MS, READING_TIMEOUT_MS, appendJsonl, baseBookId, chapterKey, configuredConversationStore, inbox, inboxDir,
+  indexLog, readJson, rowId, sameReadingChapter, validBookId, writeJson,
 } from '../shared/data.js'
 import {
   activeCharacter, characterFields, characterId, characterJobFile, characters, characterSummary,
   CHARACTERS_FILE, CHARACTER_JOBS, DEFAULT_CHARACTER, findCharacter, text,
 } from '../shared/characters.js'
 import { sweepStaleFiles } from '../shared/sweep.js'
+import { readerHistory } from './history.js'
 
 // Runtime data is private; keep new files and directories owner-only.
 process.umask(0o077)
+
+let store
+try { store = await configuredConversationStore() } catch (error) {
+  console.error('[storage]', error.code || error.message)
+  process.exit(1)
+}
 
 const PORT = Number(process.env.COREAD_PORT || 7239)
 const EXTENSION_ORIGIN = 'chrome-extension://gkndfnopaejfmdndamfeaomfekfmkhic'
@@ -30,26 +37,41 @@ fs.mkdirSync(inboxDir, { recursive: true, mode: 0o700 })
 fs.mkdirSync(CHARACTER_JOBS, { recursive: true, mode: 0o700 })
 try { sweepStaleFiles() } catch { /* maintenance must never block startup */ }
 
-// A per-install secret. Local processes can spoof the extension origin and the
-// static client header, so those only stop web pages; the token is the gate.
-// COREAD_AUTH_TOKEN is for tests and advanced setups; otherwise generate a
-// 0600 file once and keep it stable across restarts.
-let authToken
-function token() {
-  if (authToken) return authToken
-  const fromEnv = process.env.COREAD_AUTH_TOKEN?.trim()
-  if (fromEnv) return authToken = fromEnv
-  try {
-    const saved = fs.readFileSync(AUTH_TOKEN, 'utf8').trim()
-    if (saved) return authToken = saved
-  } catch { /* 首次启动 */ }
-  const fresh = randomBytes(32).toString('base64url')
-  try { fs.writeFileSync(AUTH_TOKEN, fresh + '\n', { mode: 0o600 }) } catch { /* 只读数据目录时退回内存令牌 */ }
-  return authToken = fresh
+function readToken() {
+  const value = fs.readFileSync(AUTH_TOKEN, 'utf8').trim()
+  if (!value) throw new Error('Pairing token file is empty')
+  return value
 }
 
-function digest(value) {
-  return createHash('sha256').update(String(value)).digest()
+function loadToken() {
+  const fromEnv = process.env.COREAD_AUTH_TOKEN?.trim()
+  if (fromEnv) return fromEnv
+  try {
+    return readToken()
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  const fresh = randomBytes(32).toString('base64url')
+  const temporary = `${AUTH_TOKEN}.${randomUUID()}.tmp`
+  fs.writeFileSync(temporary, fresh + '\n', { flag: 'wx', mode: 0o600 })
+  try {
+    // Publish a complete file without replacing a token created by another startup.
+    fs.linkSync(temporary, AUTH_TOKEN)
+    return fresh
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error
+    return readToken()
+  } finally {
+    fs.unlinkSync(temporary)
+  }
+}
+
+const digest = value => createHash('sha256').update(value).digest()
+let tokenDigest
+try { tokenDigest = digest(loadToken()) }
+catch (error) {
+  console.error('[auth] Cannot initialize inbox/.auth-token:', error.code || error.message)
+  process.exit(1)
 }
 
 let lastAuthNote = 0
@@ -67,14 +89,10 @@ function authorized(request) {
     return false
   }
   // Hash both sides so length differences cannot leak through timing.
-  const ok = timingSafeEqual(digest(provided), digest(token()))
-  if (!ok) noteAuth(`token mismatch (length ${provided.length})`)
+  const ok = timingSafeEqual(digest(provided), tokenDigest)
+  if (!ok) noteAuth('token mismatch')
   return ok
 }
-
-// Create the file at startup so pairing does not depend on request order.
-token()
-
 
 function settings() {
   return readJson(SETTINGS) || { enabled: false, enabledAt: 0 }
@@ -86,32 +104,25 @@ function agentStatus() {
   return status.busy ? 'working' : 'ready'
 }
 
-let recentConversation
+const conversation = store ? book => store.history(book) : readerHistory(ANNOTATIONS, CHAT_INPUT, CHAT_OUTPUT)
+const historyRevisions = new WeakMap()
 
-function conversation(bookId) {
-  const annotations = readJsonl(ANNOTATIONS)
-  const chats = readJsonl(CHAT_INPUT)
-  const replies = readJsonl(CHAT_OUTPUT)
-  if (recentConversation?.bookId === bookId && recentConversation.annotations === annotations &&
-    recentConversation.chats === chats && recentConversation.replies === replies) return recentConversation.messages
-  const messages = []
-  const addBookRows = (rows, render) => rows.forEach((entry, index) => {
-    if (baseBookId(entry.bookId) === bookId) messages.push(render(entry, index))
-  })
-  addBookRows(annotations, (entry, index) => ({
-    key: `annotation-${index}`, role: 'annotation', content: `《${entry.bookTitle}》${entry.chapter || ''}`,
-    selectedText: entry.selectedText, userNote: entry.userNote, timestamp: entry.receivedAt || entry.timestamp * 1000,
-    bookId, requestId: `annotation:${entry.id || `legacy-${index}`}`, retryOf: entry.retryOf,
-  }))
-  addBookRows(chats, (entry, index) => ({
-    key: `user-${index}`, role: 'user', content: entry.content, timestamp: entry.timestamp,
-    bookId, requestId: `chat:${entry.id || `legacy-${index}`}`, retryOf: entry.retryOf,
-  }))
-  addBookRows(replies, (entry, index) => ({ ...entry, bookId, key: `reply-${index}` }))
-  const visible = messages.sort((left, right) => left.timestamp - right.timestamp).slice(-100)
-  recentConversation = { bookId, annotations, chats, replies, messages: visible }
-  return visible
+function stateHistory(bookId, knownRevision) {
+  const messages = conversation(bookId)
+  if (knownRevision === null) return { messages }
+  if (!historyRevisions.has(messages)) historyRevisions.set(messages, randomUUID())
+  const historyRevision = historyRevisions.get(messages)
+  return knownRevision === historyRevision ? { historyRevision, historyUnchanged: true } : { historyRevision, messages }
 }
+const inputFiles = { annotation: ANNOTATIONS, chat: CHAT_INPUT }
+const messagesByFile = new Map(Object.entries(inputFiles).map(([kind, file]) => [kind, indexLog(file, (index, row, position) => {
+  index.ids.add(row.id)
+  const key = rowId(row, position)
+  if (!index.originals.has(key)) index.originals.set(key, row)
+}, () => ({ ids: new Set(), originals: new Map() }))]))
+const repliesByRequest = indexLog(CHAT_OUTPUT, (index, row) => {
+  index[row.kind === 'error' ? 'failed' : 'answered'].set(row.requestId, row)
+}, () => ({ failed: new Map(), answered: new Map() }))
 
 function json(res, status, value) {
   res.writeHead(status, { 'Content-Type': 'application/json' })
@@ -153,18 +164,19 @@ function recordReading(data, now) {
   const location = text(data.location, 150)
   if (!context || !chapterKey(context) || !location || !Number.isInteger(data.tabId)) return
   const samePage = previous?.active && previous.tabId === data.tabId && previous.bookId === context.bookId &&
-    chapterKey(previous) === chapterKey(context) && previous.location === location && now - previous.updatedAt <= READING_TIMEOUT_MS
+    sameReadingChapter(previous, context) && previous.location === location && now - previous.updatedAt <= READING_TIMEOUT_MS
   writeJson(READING, {
     ...context, location, tabId: data.tabId, active: true, updatedAt: now,
     since: samePage ? previous.since : now,
   })
 }
 
-function recordMessage(file, data, message) {
+function recordMessage(kind, data, message) {
   // A retry after a lost HTTP response must not enqueue a second model reply.
   const id = text(data.id, 100)
   if (!id) return false
-  if (!readJsonl(file).some(entry => entry.id === id)) appendJsonl(file, { ...message, id })
+  if (store) store.enqueue(kind, { ...message, id })
+  else if (!messagesByFile.get(kind)().ids.has(id)) appendJsonl(inputFiles[kind], { ...message, id })
   return true
 }
 
@@ -172,21 +184,21 @@ function originalMessage(requestId) {
   const separator = requestId.indexOf(':')
   const kind = requestId.slice(0, separator)
   const id = requestId.slice(separator + 1)
-  const file = kind === 'annotation' ? ANNOTATIONS : CHAT_INPUT
-  const entry = readJsonl(file).find((row, index) => (row.id || `legacy-${index}`) === id)
-  return { file, entry, kind }
+  const stream = kind === 'annotation' ? 'annotation' : 'chat'
+  const entry = store ? store.original(stream, id) : messagesByFile.get(stream)().originals.get(id)
+  return { entry, stream }
 }
 
 function retryMessage(data, now) {
-  const failed = readJsonl(CHAT_OUTPUT).findLast(entry => entry.kind === 'error' && entry.requestId === data.requestId)
+  const failed = store ? store.lastReply(data.requestId, 'error') : repliesByRequest().failed.get(data.requestId)
   if (!failed || baseBookId(failed.bookId) !== baseBookId(data.bookId)) return false
-  const { file, entry, kind } = originalMessage(failed.requestId)
+  const { entry, stream } = originalMessage(failed.requestId)
   if (!entry) return false
   const id = `retry-${createHash('sha256').update(failed.requestId).digest('hex')}`
   // Repeated clicks on the same failure refer to the same queued retry.
-  return recordMessage(file, { id }, {
+  return recordMessage(stream, { id }, {
     ...entry, retryOf: failed.requestId,
-    ...(kind === 'annotation' ? { receivedAt: now } : { timestamp: now }),
+    ...(stream === 'annotation' ? { receivedAt: now } : { timestamp: now }),
   })
 }
 
@@ -206,7 +218,7 @@ function enqueueCharacterJob(data, now) {
     job.passage = text(data.passage, 1800)
     if (!job.profile.name || !job.passage) return null
   } else if (data.kind === 'memory' && typeof data.requestId === 'string') {
-    const reply = readJsonl(CHAT_OUTPUT).findLast(row => row.requestId === data.requestId && row.kind !== 'error')
+    const reply = store ? store.lastReply(data.requestId, 'success') : repliesByRequest().answered.get(data.requestId)
     const { entry } = originalMessage(data.requestId)
     if (!entry || !reply || characterId(entry) !== characterId(reply) || baseBookId(reply.bookId) !== baseBookId(data.bookId)) return null
     job.characterId = characterId(reply)
@@ -235,9 +247,16 @@ const server = http.createServer(async (req, res) => {
   // 静态请求头只能挡住网页；本机其他进程可伪造它，所以必须校验配对令牌。
   if (!authorized(req)) return json(res, 401, { error: 'Unauthorized' })
   if (req.method === 'GET' && req.url.startsWith('/state?')) {
-    const bookId = baseBookId(new URL(req.url, 'http://localhost').searchParams.get('bookId'))
+    const { searchParams } = new URL(req.url, 'http://localhost')
+    const bookId = baseBookId(searchParams.get('bookId'))
     const character = characterSummary(activeCharacter(characters()))
-    return json(res, 200, { agent: agentStatus(), enabled: settings().enabled, character, messages: conversation(bookId) })
+    try {
+      return json(res, 200, { agent: agentStatus(), enabled: settings().enabled, character,
+        ...stateHistory(bookId, searchParams.get('historyRevision')) })
+    } catch (error) {
+      console.error('[storage]', error.code || 'Could not read history')
+      return json(res, 500, { error: 'Could not read history' })
+    }
   }
   if (req.method === 'GET' && req.url === '/settings') return json(res, 200, { enabled: settings().enabled })
   if (req.method === 'GET' && req.url === '/characters') {
@@ -270,7 +289,7 @@ const server = http.createServer(async (req, res) => {
         const selectedText = text(data.selectedText, 4_000)
         const userNote = text(data.userNote, 4_000)
         const characterId = activeCharacter(characters()).id
-        if (!context || !selectedText || !recordMessage(ANNOTATIONS, data, { ...context, selectedText, userNote, receivedAt: now, characterId })) {
+        if (!context || !selectedText || !recordMessage('annotation', data, { ...context, selectedText, userNote, receivedAt: now, characterId })) {
           return json(res, 400, { error: 'Invalid annotation' })
         }
         break
@@ -280,7 +299,7 @@ const server = http.createServer(async (req, res) => {
         const context = bookContext(data) || {}
         const roster = characters()
         const character = data.characterId === undefined ? activeCharacter(roster) : findCharacter(data.characterId, roster)
-        if (!character || !content || !recordMessage(CHAT_INPUT, data, { ...context, role: 'user', content, timestamp: now, characterId: character.id })) {
+        if (!character || !content || !recordMessage('chat', data, { ...context, role: 'user', content, timestamp: now, characterId: character.id })) {
           return json(res, 400, { error: 'Invalid message' })
         }
         break
@@ -339,9 +358,17 @@ const server = http.createServer(async (req, res) => {
     }
     return json(res, 200, { ok: true })
   } catch (error) {
+    if (error.code === 'COREAD_ID_CONFLICT') return json(res, 409, { error: 'Request ID conflicts with a legacy request' })
     console.error('[CoRead]', error.message)
     return json(res, 500, { error: 'Could not save request' })
   }
+})
+
+server.once('error', error => {
+  console.error(error.code === 'EADDRINUSE'
+    ? `[receiver] 127.0.0.1:${PORT} is already in use. Stop the other process on this port before starting CoRead.`
+    : `[receiver] Could not listen on 127.0.0.1:${PORT}: ${error.code || error.message}`)
+  process.exit(1)
 })
 
 server.listen(PORT, '127.0.0.1', () => {

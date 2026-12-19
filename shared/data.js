@@ -1,19 +1,44 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
-const dataDir = process.env.COREAD_DATA_DIR || fileURLToPath(new URL('../receiver/', import.meta.url))
+export const dataDir = path.resolve(process.env.COREAD_DATA_DIR || fileURLToPath(new URL('../receiver/', import.meta.url)))
 export const booksDir = path.join(dataDir, 'books')
 export const inboxDir = path.join(dataDir, 'inbox')
 export const inbox = name => path.join(inboxDir, name)
+export const SQLITE_QUEUE_WAKE = '.conversation-wake'
+
+export function loadSqliteStore() {
+  return import('./store.js').catch(error => {
+    if (error.code !== 'ERR_UNKNOWN_BUILTIN_MODULE') throw error
+    throw new Error('The SQLite backend requires Node.js 22.13 or later')
+  })
+}
+
+export async function configuredConversationStore() {
+  const backend = process.env.COREAD_STORAGE || 'jsonl'
+  if (backend === 'sqlite') {
+    const { openConversationStore } = await loadSqliteStore()
+    return openConversationStore(dataDir)
+  }
+  if (backend !== 'jsonl') throw new Error('COREAD_STORAGE must be jsonl or sqlite')
+  if (fs.existsSync(inbox('conversation.sqlite'))) throw new Error('Conversation database found; set COREAD_STORAGE=sqlite')
+  return null
+}
 
 export function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')) } catch { return null }
 }
 
 export function writeJson(file, value) {
-  fs.writeFileSync(`${file}.tmp`, JSON.stringify(value), { mode: 0o600 })
-  fs.renameSync(`${file}.tmp`, file)
+  const temporary = `${file}.${randomUUID()}.tmp`
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(value), { mode: 0o600, flag: 'wx' })
+    fs.renameSync(temporary, file)
+  } finally {
+    fs.rmSync(temporary, { force: true })
+  }
 }
 
 const jsonlCache = new Map()
@@ -28,46 +53,74 @@ function parseLines(text) {
   return rows
 }
 
-// Read [start, end) without decoding the bytes before `start`, so an append
-// costs the added bytes instead of the whole log. The caller guarantees `start`
-// is a newline boundary.
-function readTail(file, start, end) {
-  const fd = fs.openSync(file, 'r')
+function readRange(fd, start, end) {
   const buffer = Buffer.allocUnsafe(end - start)
-  let bytesRead
-  try { bytesRead = fs.readSync(fd, buffer, 0, buffer.length, start) } finally { fs.closeSync(fd) }
-  const tail = buffer.subarray(0, bytesRead)
-  return { rows: parseLines(tail.toString('utf8')), size: start + bytesRead, complete: tail.length === 0 || tail[tail.length - 1] === newline }
+  let offset = 0
+  while (offset < buffer.length) {
+    const bytes = fs.readSync(fd, buffer, offset, buffer.length - offset, start + offset)
+    if (!bytes) throw new Error('Log shortened while reading')
+    offset += bytes
+  }
+  return buffer
 }
 
-export function readJsonl(file) {
+// Internal, synchronous view: callers must not mutate or retain it as a snapshot.
+// Identity is stable across appends; a rebuild replaces the array.
+export function logRows(file) {
+  let fd
   try {
-    const { size, mtimeMs, ctimeMs, ino } = fs.statSync(file)
+    const stat = fs.statSync(file)
     const cached = jsonlCache.get(file)
-    if (cached?.size === size && cached.mtimeMs === mtimeMs && cached.ctimeMs === ctimeMs && cached.ino === ino) return cached.rows
-    if (cached?.ino === ino && cached.complete && size > cached.size) {
-      // Only a file that previously ended on a newline has a valid byte offset.
-      const tail = readTail(file, cached.size, size)
-      if (tail.size > cached.size) {
-        const rows = [...cached.rows, ...tail.rows]
-        jsonlCache.set(file, { size: tail.size, mtimeMs, ctimeMs, ino, rows, complete: tail.complete })
-        return rows
-      }
-    }
-    const data = fs.readFileSync(file)
-    const rows = parseLines(data.toString('utf8'))
+    if (cached?.size === stat.size && cached.mtimeMs === stat.mtimeMs && cached.ctimeMs === stat.ctimeMs &&
+      cached.ino === stat.ino && cached.dev === stat.dev) return cached.rows
+    fd = fs.openSync(file, 'r')
+    const { size, mtimeMs, ctimeMs, ino, dev } = fs.fstatSync(fd)
+    const append = cached?.ino === ino && cached.dev === dev && cached.complete && size > cached.size
+    const data = readRange(fd, append ? cached.size : 0, size)
+    const added = parseLines(data.toString('utf8'))
+    const rows = append ? cached.rows : added
+    if (append) for (const row of added) rows.push(row)
     const complete = data.length === 0 || data[data.length - 1] === newline
-    jsonlCache.set(file, { size, mtimeMs, ctimeMs, ino, rows, complete })
+    jsonlCache.set(file, { size, mtimeMs, ctimeMs, ino, dev, rows, complete })
     return rows
   } catch {
     jsonlCache.delete(file)
     return emptyLog
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd)
+  }
+}
+
+export function readJsonl(file) {
+  const rows = logRows(file)
+  const cached = jsonlCache.get(file)
+  return cached ? (cached.snapshot ??= rows.slice()) : rows
+}
+
+// Rebuild on replacement; replay only the newly parsed rows on append.
+export function indexLog(file, add, create = () => new Map()) {
+  let indexed
+  let count = 0
+  let index
+  return () => {
+    const rows = logRows(file)
+    if (rows !== indexed) {
+      indexed = rows
+      count = 0
+      index = create()
+    }
+    for (; count < rows.length; count++) add(index, rows[count], count)
+    return index
   }
 }
 
 export function appendJsonl(file, value) {
   fs.appendFileSync(file, JSON.stringify(value) + '\n', { mode: 0o600 })
 }
+
+export const rowId = (row, index) => row.id || `legacy-${index}`
+export const requestId = (kind, row, index) => `${kind}:${rowId(row, index)}`
+export const annotationTime = row => row.receivedAt || row.timestamp * 1000
 
 export function validBookId(id) {
   return typeof id === 'string' && /^[a-z\d_-]{1,150}$/i.test(id)
@@ -80,6 +133,11 @@ export function baseBookId(id) {
 
 export function chapterKey({ chapter, chapterUid }) {
   return chapter || chapterUid || ''
+}
+
+// A title-only legacy row cannot identify a UID-bearing active chapter.
+export function sameReadingChapter(left, right) {
+  return chapterKey(left) === chapterKey(right) && (left.chapterUid || '') === (right.chapterUid || '')
 }
 
 export const AGENT_TIMEOUT_MS = 8_000

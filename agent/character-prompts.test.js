@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { characterFields } from '../shared/characters.js'
 import {
-  characterVoice, DESIGN_PROMPT, DIALOGUE_VOICE_PROMPT, directQuestion, memoryRewrite, naturalVoice,
+  characterVoice, DESIGN_PROMPT, DIALOGUE_VOICE_PROMPT, directQuestion, naturalVoice,
   readingReply, READING_REPLY_PROMPT, REFERENCE_VOICE_PROMPT, REVIEW_VOICE_PROMPT, spokenReply,
 } from './character-prompts.js'
 
@@ -17,14 +17,12 @@ test('the displayed character reply excludes its private observation and JSON fi
   }
 })
 
-test('code fences are filtered for display while raw model metadata remains parseable', () => {
+test('fenced content is filtered for display', () => {
   for (const language of ['', 'text', 'md', 'json']) {
     for (const padding of ['', ' ', '\n', '\n\n  ']) {
-      const block = '```' + language + '\n【PROFILE_REWRITE】' + padding + '读者喜欢短句。\n【SOUL_REWRITE】' + padding + '留意反差。\n```'
-      assert.deepEqual(memoryRewrite(block), ['读者喜欢短句。', '留意反差。'])
+      const block = '```' + language + '\n' + padding + '读者喜欢短句。\n```'
       assert.equal(spokenReply(`看这里。\n${block}\n再看下一句。`), '看这里。\n\n再看下一句。')
       assert.equal(spokenReply(block), '')
-      assert.equal(memoryRewrite(block.replace('留意反差。', '')), null)
     }
   }
 })
@@ -43,12 +41,20 @@ test('chat strips generic bookends and inline model metadata without removing a 
   assert.equal(spokenReply('确实有两只杯子。'), '确实有两只杯子。')
 })
 
-test('displayed character replies drop hedges that would make the judgment sound evasive', () => {
-  assert.equal(readingReply(JSON.stringify({
-    observation: 'A private judgment.', reply: '法律可能保护弱者，但有时候也会限制自由。',
-  })), '法律保护弱者，但也会限制自由。')
-  assert.equal(readingReply(JSON.stringify({ observation: 'x', reply: '她这样改，是想给自己留退路。' })),
-    '她这样改，是想给自己留退路。')
+test('displayed character replies preserve uncertainty, frequency, and words containing a qualifier', () => {
+  for (const reply of [
+    '她可能没签字。',
+    '也许只有副本能公开。',
+    '或许来不及补签。',
+    '她似乎没看见末行。',
+    '这大概有三尺长。',
+    '机器有时会漏掉末位。',
+    '法律可能保护弱者，但有时候也会限制自由。',
+    '不排除补签的可能性。',
+    '这种纸尽可能别碰水。',
+  ]) {
+    assert.equal(readingReply(JSON.stringify({ observation: 'A private judgment.', reply })), reply)
+  }
 })
 
 test('a direct question gets an answer instead of a bounced-back follow-up', () => {
