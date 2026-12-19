@@ -129,6 +129,45 @@ test('an open preview retries transient polls and settles on the answer', async 
   }
 })
 
+test('changing the passage or voice invalidates the previous test reply', async () => {
+  const panel = editor(action => {
+    if (action === 'characterJob') return { id: 'preview' }
+    if (action === 'characterResult') return { content: 'Answer for the earlier draft' }
+  })
+  panel.open()
+  await setImmediate()
+  panel.get('preview-passage').value = 'Original passage'
+  panel.get('preview-character').click()
+  await setImmediate()
+  assert.equal(panel.get('preview-result').textContent, 'Answer for the earlier draft')
+  panel.get('traits').value = 'New voice'
+  panel.get('character-form').input(event())
+  assert.equal(panel.get('preview-result').textContent, '')
+  assert.match(panel.get('character-feedback').textContent, /重新试聊/u)
+})
+
+test('source options expire when generation inputs change', async () => {
+  const panel = editor(action => {
+    if (action === 'characterJob') return { id: 'design' }
+    if (action === 'characterResult') return { references: { choices: [{ url: 'https://example.com/book', title: 'First book' }] } }
+  })
+  panel.open()
+  await setImmediate()
+  panel.get('new-character').click()
+  panel.get('character-name').value = 'Character'
+  panel.get('work-title').value = 'First book'
+  await panel.get('generate-character').click()
+  const choice = panel.get('reference-options').querySelector('button')
+  assert.equal(choice.textContent, 'First book')
+  panel.get('design-brief').value = 'Changed input'
+  panel.get('character-form').input(event())
+  assert.equal(panel.get('design-suggestion').hidden, true)
+  await choice.click()
+  assert.equal(panel.calls.filter(([action]) => action === 'characterJob').length, 1)
+  await panel.get('generate-character').click()
+  assert.equal(panel.calls.filter(([action]) => action === 'characterJob').at(-1)[1].job.sourceUrl, '')
+})
+
 test('capture removal completion belongs to the editor session that started it', async () => {
   for (const reject of [false, true]) {
     const removing = deferred()
@@ -191,6 +230,36 @@ test('a suggested memory is saved only after the reader adds it and saves the pr
     assert.deepEqual(panel.calls.filter(([name]) => name === 'saveCharacter').map(([, data]) => data.profile.memory),
       action === 'dismiss' ? [] : [action === 'add and save' ? '既有记忆\n读者改写的记忆' : '既有记忆'])
   }
+})
+
+test('a concurrent profile edit retains a memory proposal for review before saving again', async () => {
+  let revision = 1
+  const panel = editor((action, data) => {
+    if (action === 'character') return { ...profile, revision, memory: revision === 1 ? 'Old memory' : 'Newer memory' }
+    if (action === 'characterJob') return { id: 'memory' }
+    if (action === 'characterResult') return { content: 'Suggested memory' }
+    if (action === 'saveCharacter') {
+      if (data.profile.revision !== revision) throw Object.assign(new Error('Changed'), { status: 409 })
+      return { ...data.profile, revision: ++revision }
+    }
+  })
+  panel.get('reading-memory').maxLength = 900
+  panel.open({ characterId: 'default', requestId: 'chat:example' })
+  await setImmediate()
+  panel.get('memory-draft').value = 'Reviewed proposal'
+  await panel.get('add-memory').click()
+  revision = 2
+  await panel.get('character-form').submit(event())
+  assert.equal(panel.get('reading-memory').value, 'Newer memory')
+  assert.equal(panel.get('memory-draft').value, 'Reviewed proposal')
+  assert.equal(panel.get('memory-suggestion').hidden, false)
+  assert.equal(panel.get('save-character').disabled, true)
+  assert.equal(panel.document.activeElement, panel.get('memory-draft'))
+  await panel.get('add-memory').click()
+  await panel.get('character-form').submit(event())
+  assert.deepEqual(panel.calls.filter(([action]) => action === 'saveCharacter').map(([, { profile }]) => [profile.revision, profile.memory]), [
+    [1, 'Old memory\nReviewed proposal'], [2, 'Newer memory\nReviewed proposal'],
+  ])
 })
 
 test('committing an IME composition does not generate a draft from the character name', async () => {

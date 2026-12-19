@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { characterFields } from '../shared/characters.js'
 import {
-  characterVoice, DESIGN_PROMPT, DIALOGUE_VOICE_PROMPT, directQuestion, naturalVoice,
+  characterVoice, DESIGN_PROMPT, DIALOGUE_VOICE_PROMPT, naturalVoice,
   readingReply, READING_REPLY_PROMPT, REFERENCE_VOICE_PROMPT, REVIEW_VOICE_PROMPT, spokenReply,
 } from './character-prompts.js'
 
@@ -85,15 +85,6 @@ test('voice and design prompts ban dispositional, meta and hedge filler', () => 
   assert.match(prompt, /不用「取决于」「双刃剑」/u)
   assert.match(prompt, /不先问读者/u)
   assert.match(prompt, /结尾不把问题抛回去/u)
-})
-
-test('a question typed as a test passage is answered instead of treated as a quotation', () => {
-  for (const value of ['你怎么看待法律', '你怎么看待法律？', '请问，你会怎么选？', '你觉得他该走吗?']) {
-    assert.equal(directQuestion(value), true, value)
-  }
-  for (const value of ['法律应当服务于社会。', '他问：“你怎么看？”', '你怎么看待法律？然后他走了。', '《你怎么看》是一本书。', '']) {
-    assert.equal(directQuestion(value), false, value)
-  }
 })
 
 test('written personality takes precedence over every preset in chat and occasional notes', () => {

@@ -62,8 +62,8 @@ test('a model-only change holds interrupted and queued work on both stores until
     const provider = http.createServer(async (req, res) => {
       const chunks = []
       for await (const chunk of req) chunks.push(chunk)
-      const { model, messages } = JSON.parse(Buffer.concat(chunks))
-      calls.push({ model, content: messages.at(-1).content, key: req.headers.authorization })
+      const { model, messages, response_format } = JSON.parse(Buffer.concat(chunks))
+      calls.push({ model, content: messages.at(-1).content, key: req.headers.authorization, ...(response_format && { response_format }) })
       if (model === 'vendor/first') return // First call is interrupted before publication.
       res.end(JSON.stringify({ choices: [{ message: { content: 'verified reply' } }] }))
     }).listen(0, '127.0.0.1')
@@ -114,6 +114,14 @@ test('a model-only change holds interrupted and queued work on both stores until
       { model: 'vendor/second', content: 'interrupted', key: `Bearer ${key}` },
       { model: 'vendor/second', content: 'queued', key: `Bearer ${key}` },
     ])
+    const passage = '你觉得谁留下了收据？'
+    const preview = await post('/character-jobs', { kind: 'preview', profile: { id: 'default', name: 'Draft', traits: '留意动作' }, passage })
+    assert.equal(preview.status, 202)
+    const { id } = await preview.json()
+    await waitFor(async () => (await get(`/character-jobs/${id}`)).content === 'verified reply')
+    assert.equal(JSON.parse(calls.at(-1).content.split('\n').at(-1)).选段, passage)
+    assert.equal(calls.at(-1).response_format, undefined)
+    assert.equal((await get('/state?bookId=fixture-book')).messages.length, 4)
     await replacement.stop()
   })
 })

@@ -268,6 +268,12 @@ function enqueueCharacterJob(data, now) {
     if (!job.brief && !job.reference && !job.name && !job.workTitle && !job.sourceUrl && !job.excerpts.length) return null
   } else if (data.kind === 'preview') {
     job.profile = characterFields({ ...data.profile, avatar: '' })
+    if (data.profile?.id === DEFAULT_CHARACTER.id) {
+      const savedDefault = findCharacter(DEFAULT_CHARACTER.id, characters())
+      const matchesSaved = JSON.stringify(characterFields({ ...savedDefault, avatar: '' })) === JSON.stringify(job.profile)
+      job.profile.id = DEFAULT_CHARACTER.id
+      job.profile.revision = matchesSaved ? savedDefault.revision : savedDefault.revision + 1
+    }
     job.passage = text(data.passage, 1800)
     if (!job.profile.name || !job.passage) return null
   } else if (data.kind === 'memory' && typeof data.requestId === 'string') {

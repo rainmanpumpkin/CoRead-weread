@@ -11,7 +11,7 @@ import {
   activeCharacter, characterId, characters, CHARACTER_JOBS, CHARACTER_JOB_TIMEOUT_MS,
   DEFAULT_CHARACTER, findCharacter,
 } from '../shared/characters.js'
-import { characterVoice, directQuestion, MEMORY_PROMPT, readingReply, READING_REPLY_PROMPT, spokenReply } from './character-prompts.js'
+import { characterVoice, MEMORY_PROMPT, readingReply, READING_REPLY_PROMPT, spokenReply } from './character-prompts.js'
 import { designCharacter } from './character-design.js'
 import { recall } from './scripts/recall.js'
 import { createModelClient, ModelConfigError, resolveConfig } from './model-client.js'
@@ -237,9 +237,8 @@ function candidate({ ignoreAttempt = false } = {}) {
 
 async function characterJob(job, signal) {
   if (job.kind === 'preview') {
-    const question = directQuestion(job.passage)
-    const content = await respondAsCharacter(job.profile, [{ role: 'user', content: question ? job.passage.trim() : annotationPrompt({ selectedText: job.passage }) }],
-      { maxTokens: 350, signal, chat: question })
+    const content = await respondAsCharacter(job.profile, [{ role: 'user', content: annotationPrompt({ selectedText: job.passage }) }],
+      { maxTokens: 350, signal })
     const speech = spokenReply(content)
     if (!speech) throw new Error('模型没有返回可显示的回复')
     return { content: speech }

@@ -425,13 +425,15 @@ test('an in-flight note rechecks reading, profile and foreground work before pub
 
 test('a character preview uses the submitted draft and persists only the job result', { concurrency: 2 }, async t => {
   const cases = [
-    ['passage', '蓝杯留在窗台上，说话的人先走了。', false],
-    ['direct question', '你觉得谁把蓝杯放在窗台上？', true],
+    ['passage', '蓝杯留在窗台上，说话的人先走了。'],
+    ['question-shaped passage', '你觉得谁把蓝杯放在窗台上？'],
+    ['unsaved Default', '你觉得谁把蓝杯放在窗台上？', 'default'],
   ]
-  await Promise.all(cases.map(([name, passage, question]) => t.test(name, { timeout: 8_000 }, async child => {
+  await Promise.all(cases.map(([name, passage, id]) => t.test(name, { timeout: 8_000 }, async child => {
     const fixture = await sandbox(child)
     const jobPath = 'character-jobs/00000000-0000-4000-8000-000000000001.json'
-    const job = { kind: 'preview', timestamp: now, profile: { name: '预览草稿', traits: '先留意谁把杯子拿走' }, passage }
+    const profile = { name: '预览草稿', traits: '先留意谁把杯子拿走', ...(id && { id, revision: 1 }) }
+    const job = { kind: 'preview', timestamp: now, profile, passage }
     const history = JSON.stringify({ ...book, role: 'assistant', content: '已有历史', timestamp: now - 1000 }) + '\n'
     await fixture.write(jobPath, job)
     await writeFile(fixture.file(replyFile), history)
@@ -445,15 +447,9 @@ test('a character preview uses the submitted draft and persists only the job res
     assert.equal(messages.length, 2, 'preview does not consume the saved conversation')
     assert.deepEqual(JSON.parse(await fixture.read(jobPath)), job)
     const content = '杯子留在窗台上，回来的人得走到窗边。'
-    if (question) {
-      assert.equal(messages[1].content, passage)
-      assert.equal(json, undefined)
-      await agent.respond(request, content)
-    } else {
-      assert.equal(JSON.parse(messages[1].content.split('\n').at(-1)).选段, passage)
-      assert.deepEqual(json, { type: 'json_object' })
-      await agent.respond(request, JSON.stringify({ observation: '私下的观察', reply: content }))
-    }
+    assert.equal(JSON.parse(messages[1].content.split('\n').at(-1)).选段, passage)
+    assert.deepEqual(json, id === 'default' ? undefined : { type: 'json_object' })
+    await agent.respond(request, id === 'default' ? content : JSON.stringify({ observation: '私下的观察', reply: content }))
     const savedJob = await agent.waitFor('preview result', async () => {
       const value = JSON.parse(await fixture.read(jobPath))
       if (value.result) return value
@@ -471,7 +467,7 @@ test('a preview response racing a burst waits for both foreground queues to drai
   await fixture.write(path, job)
   const agent = fixture.start()
   const preview = await agent.request(0)
-  assert.equal(preview.payload.messages.at(-1).content, job.passage)
+  assert.equal(JSON.parse(preview.payload.messages.at(-1).content.split('\n').at(-1)).选段, job.passage)
 
   const annotations = queued('annotation', [now + 1, now + 3])
   const chats = queued('chat', [now + 1, now - 1])
@@ -490,7 +486,7 @@ test('a preview response racing a burst waits for both foreground queues to drai
     await agent.respond(request, `Reply ${entry.marker}`, { advance: index === order.length - 1 ? 500 : 0 })
   }
   const resumed = await agent.request(order.length + 1)
-  assert.equal(resumed.payload.messages.at(-1).content, job.passage)
+  assert.equal(JSON.parse(resumed.payload.messages.at(-1).content.split('\n').at(-1)).选段, job.passage)
   assert.deepEqual(JSON.parse(await fixture.read(path)), job)
   await waitForCursors(fixture, agent, annotations.length, chats.length)
   assert.deepEqual((await fixture.readRows(replyFile)).map(row => [row.requestId, row.content]),

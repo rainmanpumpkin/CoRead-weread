@@ -46,7 +46,13 @@ export function characterEditor(request, onUse, windowId) {
   const work = get('work-title')
   const materials = get('design-materials')
   const toggleReferences = get('toggle-references')
+  const designSuggestion = get('design-suggestion')
+  const previewSection = get('preview-section')
+  const previewPassage = get('preview-passage')
+  const previewResult = get('preview-result')
   let roster, profile, avatar, creationId, resolvedSource
+  let designBasis, previewBasis
+  let addedMemory
   let captures = []
   let capturesVersion = 0
   let usedCaptureIds = []
@@ -77,7 +83,39 @@ export function characterEditor(request, onUse, windowId) {
 
   function dirty() { return profile && JSON.stringify(readProfile()) !== baseline }
 
+  function designInputs() {
+    return { name: nameInput.value.trim(), workTitle: work.value.trim(), brief: brief.value.trim(), reference: reference.value.trim(),
+      excerpts: captures.map(entry => entry.text) }
+  }
+
+  get('design-preview').addEventListener('click', () => {
+    previewSection.open = true
+    previewPassage.focus()
+  })
+  get('design-tune').addEventListener('click', () => {
+    get('tune-section').open = true
+    get('traits').focus()
+  })
+
+  function previewInputs() {
+    const { avatar, revision, creationId, ...draft } = readProfile()
+    return { profile: draft, passage: previewPassage.value.trim() }
+  }
+
+  function checkResults() {
+    if (designBasis && designBasis !== JSON.stringify(designInputs())) {
+      designBasis = resolvedSource = undefined
+      designSuggestion.hidden = true
+    }
+    if (previewBasis && previewBasis !== JSON.stringify(previewInputs())) {
+      previewBasis = undefined
+      previewResult.textContent = ''
+      if (notice.textContent === '试聊完成。') notice.textContent = '设定或选段已更改，可以重新试聊。'
+    }
+  }
+
   function updateControls() {
+    checkResults()
     fields.hidden = !profile
     fields.disabled = busy || !profile
     fields.setAttribute('aria-busy', String(busy))
@@ -141,6 +179,7 @@ export function characterEditor(request, onUse, windowId) {
   function loadFields(value) {
     profile = value
     renaming = false
+    addedMemory = undefined
     showChooser(false)
     creationId = value.id ? undefined : crypto.randomUUID()
     get('character-name').value = value.name || ''
@@ -152,10 +191,10 @@ export function characterEditor(request, onUse, windowId) {
     setAvatar(value.avatar)
     setExamples(value.examples)
     // Keep the sample passage when switching editor profiles for easy comparison.
-    work.value = brief.value = reference.value = get('preview-result').textContent = ''
-    resolvedSource = ''
+    work.value = brief.value = reference.value = previewResult.textContent = ''
+    designBasis = previewBasis = resolvedSource = undefined
     usedCaptureIds = []
-    get('memory-suggestion').hidden = get('design-suggestion').hidden = true
+    get('memory-suggestion').hidden = designSuggestion.hidden = true
     get('generate-character').classList.remove('quiet')
     for (const section of fields.querySelectorAll('details')) section.open = false
     design.classList.toggle('new-design', !value.id)
@@ -234,7 +273,7 @@ export function characterEditor(request, onUse, windowId) {
     roster = profile = null
     showChooser(false)
     list.replaceChildren()
-    get('preview-passage').value = ''
+    previewPassage.value = ''
     dialog.showModal()
     get('companion').setAttribute('aria-expanded', 'true')
     run('正在读取角色…', async (current, signal) => {
@@ -327,8 +366,25 @@ export function characterEditor(request, onUse, windowId) {
     if (!completeExamples(value)) return
     const changedName = !nameField.hidden
     const currentSession = session
+    let reviewMemory = false
     await run('正在保存…', async () => {
-      const saved = await request('saveCharacter', { profile: value })
+      let saved
+      try { saved = await request('saveCharacter', { profile: value }) }
+      catch (error) {
+        const previous = JSON.parse(baseline)
+        const memoryOnly = JSON.stringify({ ...value, memory: previous.memory }) === baseline
+        if (error.status !== 409 || !addedMemory || !memoryOnly || value.memory !== addedMemory.combined) throw error
+        const latest = await request('character', { id: value.id }).catch(() => null)
+        if (!latest) throw error
+        const proposal = addedMemory.suggestion
+        loadFields(latest)
+        get('tune-section').open = get('memory-section').open = true
+        get('memory-draft').value = proposal
+        get('memory-suggestion').hidden = false
+        reviewMemory = true
+        notice.textContent = '已读取最新角色。记忆建议仍在，请核对后重新加入。'
+        return
+      }
       const summary = { id: saved.id, name: saved.name, revision: saved.revision }
       const index = roster.profiles.findIndex(item => item.id === saved.id)
       if (index === -1) roster.profiles.push(summary)
@@ -336,6 +392,7 @@ export function characterEditor(request, onUse, windowId) {
       profile = saved
       nameInput.value = saved.name
       renaming = false
+      addedMemory = undefined
       creationId = undefined
       baseline = JSON.stringify(readProfile())
       populateList()
@@ -348,7 +405,9 @@ export function characterEditor(request, onUse, windowId) {
       if (saved.id === roster.activeId) onUse(saved)
       notice.textContent = '已保存。'
     }, '未能保存，改动仍在这里。请重试。', true)
-    if (changedName && session === currentSession && dialog.open && !rename.hidden) rename.focus()
+    if (session !== currentSession || !dialog.open) return
+    if (reviewMemory) get('memory-draft').focus()
+    else if (changedName && !rename.hidden) rename.focus()
   })
   use.addEventListener('click', () => {
     run('正在切换…', async () => {
@@ -388,6 +447,7 @@ export function characterEditor(request, onUse, windowId) {
 
   function showCaptures(entries) {
     captures = entries
+    checkResults()
     toggleReferences.textContent = entries.length ? `参考 · ${entries.length} 段` : '添加参考'
     get('capture-list').replaceChildren(...entries.map(({ id, title, chapter, text }) => {
       const item = document.createElement('li')
@@ -454,7 +514,10 @@ export function characterEditor(request, onUse, windowId) {
       button.type = 'button'
       button.className = 'plain'
       button.textContent = choice.title
-      button.addEventListener('click', () => generate(choice.url))
+      const basis = designBasis
+      button.addEventListener('click', () => {
+        if (basis === JSON.stringify(designInputs())) generate(choice.url)
+      })
       item.append(button)
       return item
     })
@@ -474,46 +537,56 @@ export function characterEditor(request, onUse, windowId) {
 
   async function generate(sourceUrl = '', inspirationOnly = false) {
     if (busy) return
-    const name = get('character-name').value.trim()
-    const workTitle = work.value.trim()
-    const preferences = brief.value.trim()
+    checkResults()
+    const inputs = designInputs()
+    const basis = JSON.stringify(inputs)
+    const { name } = inputs
     const selected = captures.slice()
-    if (!name && !workTitle && !preferences && !reference.value.trim() && !selected.length) {
-      get('character-name').focus()
+    if (!name && !inputs.workTitle && !inputs.brief && !inputs.reference && !inputs.excerpts.length) {
+      nameInput.focus()
       notice.textContent = '输入名字，或加一点灵感。'
       return
     }
-    run('正在写草稿、试听口吻…', async (current, signal) => {
-      const reply = await result({ kind: 'design', workTitle, sourceUrl: sourceUrl || resolvedSource, reference: reference.value.trim(),
-        brief: preferences, inspirationOnly, name, excerpts: selected.map(entry => entry.text) }, signal)
+    const currentSession = session
+    let generated = false
+    await run('正在写草稿、试听口吻…', async (current, signal) => {
+      const reply = await result({ kind: 'design', ...inputs, sourceUrl: inspirationOnly ? '' : sourceUrl || resolvedSource || '', inspirationOnly }, signal)
       if (!current()) return
+      if (basis !== JSON.stringify(designInputs())) {
+        notice.textContent = '参考已更改，请重新生成。'
+        return
+      }
       const { draft } = reply
+      generated = Boolean(draft)
+      get('design-next').hidden = !draft
       get('design-draft').hidden = !draft?.examples.length
       get('design-draft').textContent = draft?.examples.map(example => `读者：${example.reader}\n搭子：${example.reply}`).join('\n\n') || ''
-      showReferences(draft, reply.references)
-      get('design-suggestion').hidden = false
       if (draft) {
         get('generate-character').classList.add('quiet')
         if (sourceUrl) resolvedSource = sourceUrl
         if (inspirationOnly) resolvedSource = ''
-        if (!name && draft.name) get('character-name').value = draft.name
+        if (!name && draft.name) nameInput.value = draft.name
         if (draft.tone) get('tone').value = draft.tone
         get('traits').value = draft.traits
         if (reply.references?.subjectKind === 'person') get('backstory').value = ''
         else if (draft.backstory) get('backstory').value = draft.backstory
         setExamples(draft.examples)
-        get('preview-result').textContent = ''
         usedCaptureIds = selected.map(entry => entry.id)
       }
-      get('design-suggestion').scrollIntoView({ block: 'start' })
+      designBasis = JSON.stringify(designInputs())
+      showReferences(draft, reply.references)
+      designSuggestion.hidden = false
+      designSuggestion.scrollIntoView({ block: 'start' })
       notice.textContent = draft ? (draft.examples.length ? '草稿已生成。可试聊、微调或保存。' : '口吻草稿已生成。先用一段文字试聊。')
         : reply.references?.choices?.length ? '请选择来源，或直接写灵感草稿。'
           : reply.references?.notices?.includes('voice-unavailable') ? referenceNotices['voice-unavailable'] : '没写出可用的试听样例。可以重新生成或补一段参考。'
     }, '未能生成设定。请确认共读助手在线后重试。')
+    if (generated && session === currentSession && dialog.open && !designSuggestion.hidden) get('design-preview').focus({ preventScroll: true })
   }
   get('generate-character').addEventListener('click', () => generate())
-  get('inspiration-draft').addEventListener('click', () => generate('', true))
-  for (const field of [work, get('character-name'), reference]) field.addEventListener('input', () => { resolvedSource = '' })
+  get('inspiration-draft').addEventListener('click', () => {
+    if (designBasis === JSON.stringify(designInputs())) generate('', true)
+  })
   for (const field of [work, get('character-name')]) field.addEventListener('keydown', event => {
     if (field === nameInput && renaming) return
     if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || !design.open) return
@@ -523,18 +596,22 @@ export function characterEditor(request, onUse, windowId) {
 
   get('preview-character').addEventListener('click', () => {
     if (busy) return
-    const passage = get('preview-passage').value.trim()
-    const value = readProfile()
-    if (!value.name) { get('character-name').focus(); notice.textContent = '试聊前请给角色取个名字。'; return }
-    if (!passage) { get('preview-passage').focus(); return }
-    if (!completeExamples(value)) return
-    delete value.avatar
-    get('preview-result').textContent = ''
+    const inputs = previewInputs()
+    if (!inputs.profile.name) { nameInput.focus(); notice.textContent = '试聊前请给角色取个名字。'; return }
+    if (!inputs.passage) { previewPassage.focus(); return }
+    if (!completeExamples(inputs.profile)) return
+    previewResult.textContent = ''
+    const basis = JSON.stringify(inputs)
     run('正在试聊…', async (current, signal) => {
-      const reply = await result({ kind: 'preview', profile: value, passage }, signal)
+      const reply = await result({ kind: 'preview', ...inputs }, signal)
       if (!current()) return
-      get('preview-result').textContent = reply.content
-      get('preview-result').scrollIntoView({ block: 'nearest' })
+      if (basis !== JSON.stringify(previewInputs())) {
+        notice.textContent = '设定或选段已更改，可以重新试聊。'
+        return
+      }
+      previewBasis = basis
+      previewResult.textContent = reply.content
+      previewResult.scrollIntoView({ block: 'nearest' })
       notice.textContent = '试聊完成。'
     }, '试聊失败。请确认共读助手在线后重试。')
   })
@@ -546,6 +623,7 @@ export function characterEditor(request, onUse, windowId) {
     const combined = [field.value.trim(), suggestion].filter(Boolean).join('\n')
     if (combined.length > field.maxLength) { notice.textContent = '共读记忆最多 900 字，请先精简。'; return }
     field.value = combined
+    addedMemory = { suggestion, combined }
     field.focus()
     get('memory-suggestion').hidden = true
     notice.textContent = '已加入，保存后生效。'

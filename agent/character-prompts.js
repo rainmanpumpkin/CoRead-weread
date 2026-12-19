@@ -47,13 +47,6 @@ ${JSON.stringify(material)}
 ${note ? '按【说话方式】留一句具体的新发现，不提问，不用问题收尾。' : '按【说话方式】直接回答。给一个具体判断或后果，不复述问题，不把两边都说一遍，结尾不要反问。'}`
 }
 
-export function directQuestion(text) {
-  const value = String(text || '').trim()
-  if (!value || value.length > 200 || /[。！!？?]\s*\S/u.test(value)) return false
-  if (!/^(?:请问[，,]?\s*)?(?:你|您)/u.test(value)) return false
-  return /[?？]$/u.test(value) || /(?:怎么|如何|为什么|为何|觉得|认为|看待|会不会|要不要|该不该|能不能|是不是)/u.test(value)
-}
-
 export function spokenReply(reply) {
   const content = reply.replace(/```[\s\S]*?```/gu, '').replace(/【TAKEAWAY】[^\n]*/gu, '').trim()
   const speech = content.replace(/^(?:(?:读者说|读者)[：:]\s*[^\n]*\n+\s*)?(?:搭子回|搭子|示例回复)[：:]\s*/u, '') || content
