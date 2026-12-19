@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
-import { fixtureDocument, event } from './test-fixtures.mjs'
+import { fixtureDocument, event, deferred } from './test-fixtures.mjs'
 
 const script = readFileSync(new URL('./content.js', import.meta.url), 'utf8')
 const hook = readFileSync(new URL('./page_hook.js', import.meta.url), 'utf8')
@@ -42,6 +42,8 @@ function reader() {
   const received = []
   const clipboard = []
   let annotationReply
+  let characterId = 'first'
+  let accepted = null
   const location = { pathname: '/web/reader/book', hash: '#chapter', origin: 'https://weread.qq.com' }
   const window = {
     addEventListener(type, fn) { handlers.set(type, fn) },
@@ -86,6 +88,8 @@ function reader() {
     MutationObserver: class { observe() {} }, chrome: { runtime: {
       id: 'synthetic', onMessage: { addListener() {} }, async sendMessage(message) {
         received.push(message)
+        if (message.action === 'annotationTarget') return { ok: true, data: { id: characterId } }
+        if (message.action === 'annotationStatus') return { ok: true, data: { accepted } }
         if (message.action === 'annotation' && annotationReply) return annotationReply
         return { ok: true, data: { count: 1 } }
       },
@@ -97,6 +101,8 @@ function reader() {
     clipboard, copy, document, location, navigator, received, requests, selections,
     show: () => toolbar.firstElementChild.click(event()),
     annotationResult(reply) { annotationReply = reply },
+    activate(id) { characterId = id },
+    accept(receipt) { accepted = receipt },
     select(text) { selection = text },
     popup: () => document.body.children.find(node => node.id === 'coread-popup'),
     navigate(pathname) {
@@ -176,7 +182,7 @@ test('late Copy results cannot satisfy a new request and ordinary Copy stays unt
   await show
   assert.equal(tab.requests.length, 0)
   await tab.popup().querySelectorAll('button')[2].click()
-  assert.deepEqual(tab.received.map(({ action }) => action), ['openPanel', 'annotation'])
+  assert.deepEqual(tab.received.map(({ action }) => action), ['openPanel', 'annotationTarget', 'annotation'])
 })
 
 test('Escape preserves the passage and note during IME composition and returns focus on dismissal', async () => {
@@ -214,8 +220,45 @@ test('a pairing challenge on first share leaves the passage ready for an explici
   assert.equal(send.disabled, false)
 
   tab.annotationResult({ ok: true })
+  tab.activate('second')
   await send.click()
   assert.equal(tab.popup(), undefined)
-  assert.deepEqual(tab.received.map(({ action }) => action), ['openPanel', 'annotation', 'openPanel', 'annotation'])
-  assert.deepEqual(tab.received[1].data, tab.received[3].data)
+  const attempts = tab.received.filter(({ action }) => action === 'annotation')
+  assert.equal(attempts.length, 2)
+  assert.equal(attempts[0].data.characterId, 'first')
+  assert.deepEqual(attempts[0].data, attempts[1].data)
+})
+
+test('editing a sent note checks the original receipt and cannot reuse its ID', async () => {
+  for (const committed of [false, true]) {
+    const tab = reader()
+    tab.select('DOM text')
+    await tab.show()
+    const popup = tab.popup()
+    const note = popup.querySelector('textarea')
+    const [capture, , send] = popup.querySelectorAll('button')
+    const waiting = deferred()
+    tab.annotationResult(waiting.promise)
+    note.value = 'first note'
+    const attempt = send.click()
+    await capture.click()
+    await send.click()
+    waiting.resolve({ ok: false })
+    await attempt
+    const annotations = () => tab.received.filter(({ action }) => action === 'annotation').map(({ data }) => data)
+    assert.equal(annotations().length, 1)
+    assert.ok(!tab.received.some(({ action }) => action === 'captureCharacterReference'))
+
+    tab.accept(committed ? { requestId: `annotation:${annotations()[0].id}` } : null)
+    note.value = 'changed note'
+    tab.activate('second')
+    tab.annotationResult({ ok: true })
+    await send.click()
+    assert.equal(annotations().length, 1)
+    await send.click()
+    assert.equal(tab.popup(), undefined)
+    const [original, changed] = annotations()
+    assert.notEqual(original.id, changed.id)
+    assert.deepEqual([changed.userNote, changed.characterId], ['changed note', 'second'])
+  }
 })

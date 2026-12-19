@@ -190,7 +190,12 @@ test('SQLite cutover and legacy export preserve authenticated history, retry and
   // With no wake-up event, normal polling must still pick up committed work.
   await mkdir(path.join(inbox, SQLITE_QUEUE_WAKE))
   const sqliteAgent = agent(source, 'sqlite')
-  assert.equal((await active.request('/annotation', { ...context, id: 'share', selectedText: '她把收据留在桌上。' })).status, 200)
+  const share = { ...context, id: 'share', selectedText: '她把收据留在桌上。', characterId: 'default', receipt: true }
+  const receipt = await active.request('/annotation', share)
+  assert.equal(receipt.status, 200)
+  assert.equal(receipt.data.accepted.chapterUid, '101')
+  assert.deepEqual(await active.request('/annotation', { ...share, chapterUid: '102', selectedText: 'changed excerpt' }), receipt)
+  assert.deepEqual(await active.request('/request-status?kind=annotation&id=share'), receipt)
   assert.equal((await active.request('/chat', { ...context, id: 'fail', content: 'fails' })).status, 200)
   await waitFor('failed model reply', async () => (await active.history()).some(row => row.requestId === 'chat:fail' && row.kind === 'error'))
   const retry = () => active.request('/retry', { bookId: context.bookId, requestId: 'chat:fail' })

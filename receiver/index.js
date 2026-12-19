@@ -195,6 +195,17 @@ function recordMessage(kind, data, message) {
   return true
 }
 
+function acceptedMessage(kind, id) {
+  const { entry } = originalMessage(`${kind}:${id}`)
+  return entry?.id === id ? entry : null
+}
+
+function sendReceipt(res, kind, id) {
+  const entry = acceptedMessage(kind, id)
+  const accepted = entry && { requestId: `${kind}:${id}`, ...bookContext(entry), characterId: characterId(entry) }
+  return json(res, 200, { ok: true, accepted })
+}
+
 function originalMessage(requestId) {
   const separator = requestId.indexOf(':')
   const kind = requestId.slice(0, separator)
@@ -281,6 +292,13 @@ const server = http.createServer(async (req, res) => {
       providers: Object.entries(PROVIDERS).map(([id, { label }]) => ({ id, label })) }) }
     catch { return json(res, 500, { error: 'Could not read model settings' }) }
   }
+  if (req.method === 'GET' && req.url.startsWith('/request-status?')) {
+    const { searchParams } = new URL(req.url, 'http://localhost')
+    const kind = searchParams.get('kind')
+    const id = text(searchParams.get('id'), 100)
+    if (!['annotation', 'chat'].includes(kind) || !id) return json(res, 400, { error: 'Invalid request ID' })
+    return sendReceipt(res, kind, id)
+  }
   if (req.method === 'GET' && req.url === '/settings') return json(res, 200, { enabled: settings().enabled })
   if (req.method === 'GET' && req.url === '/characters') {
     const roster = characters()
@@ -339,10 +357,14 @@ const server = http.createServer(async (req, res) => {
         const context = bookContext(data)
         const selectedText = text(data.selectedText, 4_000)
         const userNote = text(data.userNote, 4_000)
-        const characterId = activeCharacter(characters()).id
-        if (!context || !selectedText || !recordMessage('annotation', data, { ...context, selectedText, userNote, receivedAt: now, characterId })) {
+        const roster = characters()
+        const profile = data.characterId === undefined ? activeCharacter(roster) : findCharacter(data.characterId, roster)
+        const id = text(data.id, 100)
+        if (!id || !context || !selectedText || !profile || !recordMessage('annotation', data, { ...context,
+          selectedText, userNote, receivedAt: now, characterId: profile.id })) {
           return json(res, 400, { error: 'Invalid annotation' })
         }
+        if (data.receipt === true) return sendReceipt(res, 'annotation', id)
         break
       }
       case '/chat': {
@@ -350,9 +372,11 @@ const server = http.createServer(async (req, res) => {
         const context = bookContext(data) || {}
         const roster = characters()
         const character = data.characterId === undefined ? activeCharacter(roster) : findCharacter(data.characterId, roster)
-        if (!character || !content || !recordMessage('chat', data, { ...context, role: 'user', content, timestamp: now, characterId: character.id })) {
+        const id = text(data.id, 100)
+        if (!id || !character || !content || !recordMessage('chat', data, { ...context, role: 'user', content, timestamp: now, characterId: character.id })) {
           return json(res, 400, { error: 'Invalid message' })
         }
+        if (data.receipt === true) return sendReceipt(res, 'chat', id)
         break
       }
       case '/retry':

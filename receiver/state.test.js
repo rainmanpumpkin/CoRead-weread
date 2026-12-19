@@ -178,6 +178,11 @@ test('receiver replays the first accepted body per stream across process restart
     assert.equal(response.status, expected, `${route} ${JSON.stringify(payload)}`)
     assert.deepEqual(await response.json(), expected === 200 ? { ok: true } : { error: 'Invalid retry' })
   }
+  const status = async (route, id) => {
+    const response = await fetch(`/request-status?${new URLSearchParams({ kind: route.slice(1), id })}`, { headers })
+    assert.equal(response.status, 200)
+    return (await response.json()).accepted
+  }
   const id = 'shared:id'
   const bookId = 'fixture-book'
   const alias = `${bookId}k0123456789abcdef`
@@ -189,6 +194,7 @@ test('receiver replays the first accepted body per stream across process restart
   const read = async stream => (await readFile(path.join(inbox, stream.file), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
   await start()
   for (const stream of streams) {
+    assert.equal(await status(stream.route, id), null)
     await post(stream.route, payload(stream, alias, 'first'))
     await post(stream.route, payload(stream, bookId, 'changed'))
     assert.deepEqual((await read(stream)).map(row => [row.id, row.bookId, row[stream.field]]), [[id, bookId, `first ${stream.field}`]])
@@ -208,6 +214,8 @@ test('receiver replays the first accepted body per stream across process restart
   for (const [index, stream] of streams.entries()) {
     const requestId = `${stream.route.slice(1)}:${id}`
     await post(stream.route, payload(stream, 'other-book', 'replayed'))
+    assert.deepEqual(await status(stream.route, id), { requestId, bookId, bookTitle: '', chapter: 'First chapter',
+      chapterUid: '', characterId: 'default' })
     assert.deepEqual(await read(stream), originals[index])
     await Promise.all([bookId, alias, bookId].map(bookId => post('/retry', { requestId, bookId })))
     const [original, retry, ...extra] = await read(stream)

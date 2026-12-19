@@ -630,6 +630,40 @@ test('the worker forwards a revision only for the active raw book', async () => 
   assert.equal(queries.at(-1).has('historyRevision'), false)
 })
 
+test('a chat resend checks acceptance without posting to a changed or stale chapter', async () => {
+  let listen
+  let context = { chapter: '同名章', chapterUid: 'first', view: 'first' }
+  const calls = []
+  let accepted = null
+  runInNewContext(worker, { AbortSignal, URL, URLSearchParams, fetch: async (url, options) => {
+    const path = new URL(url).pathname
+    calls.push({ path, body: options.body && JSON.parse(options.body) })
+    return { ok: true, json: async () => ({ accepted }) }
+  }, chrome: {
+    runtime: { getURL: () => sidebarUrl, onMessage: { addListener(fn) { listen = fn } } },
+    tabs: { query: async () => [{ id: 5, url: 'https://weread.qq.com/web/reader/book' }], sendMessage: async () => context },
+    storage: { local: { get: async () => ({}) } }, windows: { onRemoved: { addListener() {} } },
+    sidePanel: { setPanelBehavior: async () => {} },
+  } })
+  const draft = { action: 'chat', id: 'first', bookId: 'book', readerTabId: 5, context, characterId: 'first-role', content: 'Reader draft' }
+  const send = (message = draft) => new Promise(resolve => listen(message, { url: sidebarUrl }, resolve))
+  assert.equal((await send()).ok, true)
+  assert.equal(calls.at(-1).body.chapterUid, 'first')
+  assert.equal(calls.at(-1).body.characterId, 'first-role')
+
+  for (const next of [{ ...context, chapterUid: 'second' }, { ...context, chapterUid: '' }, null]) {
+    context = next
+    assert.equal((await send()).status, 409)
+    assert.equal(calls.at(-1).path, '/request-status')
+  }
+  const noUid = { chapter: '同名章', chapterUid: '', view: 'old-view' }
+  context = { ...noUid, view: 'new-view' }
+  assert.equal((await send({ ...draft, context: noUid })).status, 409)
+  accepted = { requestId: 'chat:first', chapterUid: 'first' }
+  assert.deepEqual((await send()).data.accepted, accepted)
+  assert.equal(calls.filter(call => call.path === '/chat').length, 1)
+})
+
 test('concurrent passage captures preserve the per-window cap and dedupe by chapter identity', async () => {
   let listener
   let id = 0

@@ -65,6 +65,15 @@ function readingContext(reader) {
   return reader && chrome.tabs.sendMessage(reader.tab.id, { action: 'readingContext' }).catch(() => null)
 }
 
+function sameChapter(left, right) {
+  return Boolean(left && right && (right.chapter || right.chapterUid) &&
+    left.chapter === right.chapter && left.chapterUid === right.chapterUid && (right.chapterUid || left.view === right.view))
+}
+
+function sendStatus(kind, id) {
+  return request(`/request-status?${new URLSearchParams({ kind, id })}`)
+}
+
 async function handleMessage(message, sender) {
   if (sender.url === sidebarUrl) {
     if (message.action === 'version') return { version: chrome.runtime.getManifest().version, token: true }
@@ -76,7 +85,8 @@ async function handleMessage(message, sender) {
         query.set('historyRevision', message.historyBookId === bookId ? message.historyRevision : '')
       }
       const [context, state] = await Promise.all([readingContext(reader), request(`/state?${query}`)])
-      return { ...state, bookId, readerReady: Boolean(context), readerTabId: reader?.tab.id }
+      return { ...state, bookId, readerReady: Boolean(context?.chapter || context?.chapterUid), readerTabId: reader?.tab.id,
+        readerContext: context }
     }
     if (message.action === 'reloadReader') {
       const reader = await readingTab(message.windowId)
@@ -113,10 +123,18 @@ async function handleMessage(message, sender) {
     }
     if (message.action === 'chat') {
       const reader = await readingTab(message.windowId)
-      if ((reader?.bookId || '') !== message.bookId) return null
       const context = await readingContext(reader)
-      return request('/chat', { ...context, bookId: reader?.bookId, id: message.id, content: message.content, characterId: message.characterId })
+      const matches = (reader?.bookId || '') === message.bookId && (!reader ||
+        reader.tab.id === message.readerTabId && sameChapter(message.context, context))
+      if (!matches) {
+        const receipt = await sendStatus('chat', message.id)
+        if (receipt.accepted) return receipt
+        throw Object.assign(new Error('Reader destination changed'), { status: 409 })
+      }
+      return request('/chat', { ...message.context, bookId: message.bookId, id: message.id, content: message.content,
+        characterId: message.characterId, receipt: true })
     }
+    if (message.action === 'chatStatus') return sendStatus('chat', message.id)
     if (message.action === 'retry') {
       const reader = await readingTab(message.windowId)
       if ((reader?.bookId || '') !== message.bookId) return null
@@ -127,7 +145,13 @@ async function handleMessage(message, sender) {
 
   const bookId = bookIdFromUrl(sender.url)
   if (!bookId || sender.frameId !== 0 || !sender.tab?.id) return null
-  if (message.action === 'annotation') return request('/annotation', { ...message.data, bookId })
+  if (message.action === 'annotationTarget') {
+    const { activeId, profiles } = await request('/characters')
+    const profile = profiles.find(profile => profile.id === activeId) || profiles.find(profile => profile.id === 'default')
+    return profile && { id: profile.id, name: profile.name }
+  }
+  if (message.action === 'annotationStatus') return sendStatus('annotation', message.id)
+  if (message.action === 'annotation') return request('/annotation', { ...message.data, bookId, receipt: true })
   if (message.action === 'captureCharacterReference') {
     const { selectedText, bookTitle, chapter, chapterUid } = message.data
     const text = selectedText.trim().slice(0, 900)

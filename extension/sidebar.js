@@ -5,6 +5,7 @@ const status = document.getElementById('status')
 const replyStatus = document.getElementById('reply-status')
 const reloadReader = document.getElementById('reload-reader')
 const feedback = document.getElementById('feedback')
+const chatTarget = document.getElementById('chat-target')
 const input = document.getElementById('input')
 const send = document.getElementById('send')
 const notes = document.getElementById('notes')
@@ -24,6 +25,8 @@ extensionVersion.textContent = `当前扩展 v${chrome.runtime.getManifest().ver
 let windowId
 let bookId
 let readerTabId
+let readerContext
+let readerReady
 let seenMessageKeys
 let reloadTarget
 const renderedRows = new Map()
@@ -401,6 +404,16 @@ function showReloadReader(target) {
   if (!target && hadFocus) messages.focus({ preventScroll: true })
 }
 
+function showChatTarget() {
+  const draft = drafts.get(bookId)
+  const original = draft?.id && input.value.trim() === draft.content
+  const name = original ? draft.characterName : character?.name
+  const chapter = (original ? draft.context : readerContext)?.chapter
+  const label = [name, chapter].filter(Boolean).join(' · ')
+  chatTarget.hidden = !label
+  if (chatTarget.textContent !== label) chatTarget.textContent = label
+}
+
 async function refresh() {
   if (staleWorker) return
   if (refreshing) { refreshAgain = true; return }
@@ -427,6 +440,8 @@ async function refresh() {
     const { bookId: readerBookId, readerTabId: nextTabId } = state
     if (readerBookId !== bookId || nextTabId !== readerTabId) clearReplyStatus()
     readerTabId = nextTabId
+    readerContext = state.readerContext
+    readerReady = !stale
     showReloadReader(stale && Number.isInteger(readerTabId) ? { bookId: readerBookId, readerTabId } : null)
     if (!settingsPending) {
       notes.disabled = false
@@ -434,6 +449,7 @@ async function refresh() {
     }
     setCharacter(state.character)
     if (Array.isArray(state.messages)) render(state)
+    showChatTarget()
     announceReplies(state.messages)
     historyRevision = state.historyRevision || ''
     if (!avatarLoaded && character) {
@@ -481,25 +497,41 @@ async function submit(event) {
   const targetBook = bookId
   const draft = drafts.get(targetBook)
   const sameDraft = draft?.content === content
-  const id = sameDraft ? draft.id : crypto.randomUUID()
-  const characterId = sameDraft ? draft.characterId : character?.id
-  drafts.set(targetBook, { id, content, characterId, text: input.value })
+  if (!sameDraft && targetBook && !readerReady) {
+    feedback.textContent = '请先刷新阅读页。草稿已保留。'
+    return
+  }
+  const target = sameDraft ? draft : { id: crypto.randomUUID(), content, characterId: character?.id || 'default',
+    characterName: character?.name, readerTabId, context: readerContext, text: input.value }
   send.disabled = true
   send.setAttribute('aria-busy', 'true')
   send.textContent = '发送中…'
   input.readOnly = true
   feedback.textContent = '正在发送…'
   try {
-    await request('chat', { id, content, bookId: targetBook, characterId })
+    if (!sameDraft && draft?.id) {
+      const previous = await request('chatStatus', { id: draft.id })
+      drafts.set(targetBook, { text: target.text })
+      if (bookId === targetBook) {
+        feedback.textContent = previous.accepted ? '原消息已接收。可再次点击发送这条新消息。'
+          : '暂未查到原消息。可再次点击发送修改后的消息。'
+      }
+      refresh()
+      return
+    }
+    drafts.set(targetBook, target)
+    const { id, context, readerTabId, characterId } = target
+    const result = await request('chat', { id, content, bookId: targetBook, context, readerTabId, characterId })
     drafts.delete(targetBook)
     if (bookId === targetBook) {
       input.value = ''
-      feedback.textContent = ''
+      feedback.textContent = result.accepted ? '已接收，等待回复。' : ''
     }
     refresh()
   } catch (error) {
-    const text = error?.status === 401 ? '需要配对令牌，请先在上方「连接设置」中粘贴令牌。' : '发送失败，草稿已保留，请再发一次。'
-    drafts.get(targetBook).error = text
+    const text = error?.status === 401 ? '需要配对令牌，请先在上方「连接设置」中粘贴令牌。' : error?.status === 409
+      ? '阅读位置已变化。回到原章节可重试；修改草稿可发为新消息。' : '发送结果未确认。草稿已保留，可再次发送确认。'
+    drafts.set(targetBook, { ...(drafts.get(targetBook) || target), text: target.text, error: text })
     if (error?.status === 401 && bookId === targetBook) {
       pairing.open = true
     }
@@ -509,11 +541,13 @@ async function submit(event) {
     send.disabled = false
     send.removeAttribute('aria-busy')
     send.textContent = '发送'
+    showChatTarget()
     if (bookId === targetBook && [document.body, input, send].includes(document.activeElement)) input.focus()
   }
 }
 
 document.getElementById('chat').addEventListener('submit', submit)
+input.addEventListener('input', showChatTarget)
 async function saveToken(read) {
   const submission = ++tokenSubmission
   let raw

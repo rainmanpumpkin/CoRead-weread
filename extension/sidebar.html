@@ -159,9 +159,10 @@
   </main>
   <p id="reply-status" class="visually-hidden" role="status" aria-atomic="true"></p>
   <footer>
+    <p id="chat-target" class="muted" hidden></p>
     <p id="feedback" class="muted" role="status" aria-atomic="true"></p>
     <form id="chat">
-      <textarea id="input" aria-label="你的想法" placeholder="说说你怎么想…" maxlength="4000" rows="1"></textarea>
+      <textarea id="input" aria-label="你的想法" aria-describedby="chat-target" placeholder="说说你怎么想…" maxlength="4000" rows="1"></textarea>
       <button type="submit" id="send">发送</button>
     </form>
   </footer>

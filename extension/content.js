@@ -33,7 +33,9 @@ async function sendMessage(message) {
 const reloadHint = 'CoRead 已重新加载，请刷新阅读页后再选段。'
 
 globalThis.chrome?.runtime?.onMessage?.addListener((message, sender, respond) => {
-  if (message.action === 'readingContext' && readerPath.test(location.pathname)) respond(readingContext())
+  if (message.action === 'readingContext' && readerPath.test(location.pathname)) {
+    respond({ ...readingContext(), view: `${viewId}:${selectionRevision}:${pageRevision}` })
+  }
 })
 
 function postReading() {
@@ -91,7 +93,9 @@ function removePopup() {
 function showAnnotationPopup(anchor, selectedText, view) {
   removePopup()
   const { context } = view
-  const id = crypto.randomUUID()
+  let draft
+  let busy = false
+  let captured = false
   const panel = document.createElement('div')
   popup = panel
   panel.id = 'coread-popup'
@@ -109,12 +113,14 @@ function showAnnotationPopup(anchor, selectedText, view) {
     <p style="margin:0 0 8px;max-height:100px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></p>
     <textarea aria-label="你的想法" placeholder="写下你的想法（可选）" maxlength="4000" rows="2"
       style="width:100%;box-sizing:border-box;padding:6px;font:inherit;resize:vertical"></textarea>
+    <p class="coread-target" style="font-size:12px;color:#555;margin:4px 0"></p>
     <div role="status" style="font-size:12px;color:#555"></div>
     <div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;margin-top:6px">
       <button type="button">加入角色参考</button><button type="button">取消</button><button type="button">发送</button>
     </div>`
   panel.querySelector('p').textContent = selectedText
   const note = panel.querySelector('textarea')
+  const targetLabel = panel.querySelector('.coread-target')
   const status = panel.querySelector('[role="status"]')
   const [capture, cancel, send] = panel.querySelectorAll('button')
   function stillSelected() {
@@ -127,6 +133,16 @@ function showAnnotationPopup(anchor, selectedText, view) {
     removePopup()
     if (anchor.isConnected && anchor.getClientRects().length) anchor.focus()
   }
+  function setBusy(value) {
+    busy = value
+    send.disabled = value
+    capture.disabled = value || captured
+    note.readOnly = value
+  }
+  function showTarget(name) {
+    if (targetLabel) targetLabel.textContent = [name, context.chapter].filter(Boolean).join(' · ')
+  }
+  showTarget()
   cancel.addEventListener('click', cancelPopup)
   panel.addEventListener('keydown', event => {
     if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return
@@ -135,31 +151,54 @@ function showAnnotationPopup(anchor, selectedText, view) {
     cancelPopup()
   })
   capture.addEventListener('click', async () => {
-    if (!stillSelected()) return
-    capture.disabled = send.disabled = true
+    if (busy || captured || !stillSelected()) return
+    setBusy(true)
     const reply = await sendMessage({ action: 'captureCharacterReference', data: { ...context, selectedText } })
-    capture.disabled = send.disabled = false
+    captured = reply?.ok && !reply.data.limit
+    setBusy(false)
     status.textContent = !reply?.ok ? (globalThis.chrome?.runtime?.id ? '加入失败，请重试。' : reloadHint) : reply.data.limit
       ? '已收集 4 段，可在角色设定中移除。' : `已收集 ${reply.data.count} 段角色参考。`
-    if (reply?.ok && !reply.data.limit) capture.disabled = true
   })
   send.addEventListener('click', async () => {
-    if (!stillSelected()) return
+    if (busy || !stillSelected()) return
     void sendMessage({ action: 'openPanel' })
-    send.disabled = true
-    note.readOnly = true
+    setBusy(true)
     status.textContent = '正在发送…'
-    const data = { ...context, id, selectedText, userNote: note.value.trim() }
-    const reply = await sendMessage({ action: 'annotation', data })
-    if (reply?.ok) {
-      if (popup === panel) removePopup()
-      return
+    try {
+      const userNote = note.value.trim()
+      if (draft && draft.userNote !== userNote) {
+        const previous = await sendMessage({ action: 'annotationStatus', id: draft.id })
+        if (!previous?.ok) return showSendError(previous)
+        draft = undefined
+        showTarget()
+        status.textContent = previous.data.accepted ? '原选段已接收。可再次点击发送这条新附言。'
+          : '暂未查到原选段。可再次点击发送修改后的选段。'
+        return
+      }
+      if (!draft) {
+        const target = await sendMessage({ action: 'annotationTarget' })
+        if (!target?.ok) return showSendError(target)
+        if (popup !== panel || !stillSelected()) return
+        draft = { ...context, id: crypto.randomUUID(), selectedText, userNote, characterId: target.data.id }
+        showTarget(target.data.name)
+      }
+      if (popup !== panel || !stillSelected()) return
+      const reply = await sendMessage({ action: 'annotation', data: draft })
+      if (reply?.ok) {
+        if (popup === panel) {
+          if (document.hasFocus?.() && panel.contains(document.activeElement)) cancelPopup()
+          else removePopup()
+        }
+      } else showSendError(reply)
+    } finally {
+      setBusy(false)
+      if (popup === panel) stillSelected()
     }
-    if (reply?.status === 401) status.textContent = '请在侧栏的「连接设置」完成配对，再回到这里发送。选段和想法已保留。'
-    else status.textContent = globalThis.chrome?.runtime?.id ? '发送失败，请确认 CoRead 已启动后重试' : reloadHint
-    send.disabled = false
-    note.readOnly = false
   })
+  function showSendError(reply) {
+    if (reply?.status === 401) status.textContent = '请在侧栏的「连接设置」完成配对，再回到这里发送。选段和想法已保留。'
+    else status.textContent = globalThis.chrome?.runtime?.id ? '发送结果未确认。选段和想法已保留，可再次发送确认。' : reloadHint
+  }
   document.body.appendChild(panel)
   note.focus()
 }
