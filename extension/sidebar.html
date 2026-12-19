@@ -209,7 +209,7 @@
       </header>
       <div class="editor-body">
         <div class="actions">
-          <button type="button" id="choose-character" class="quiet" aria-expanded="false" aria-controls="character-list" disabled>切换角色</button>
+          <button type="button" id="choose-character" class="quiet" aria-expanded="false" aria-controls="character-list" disabled>编辑其他角色</button>
           <button type="button" id="new-character" class="quiet" aria-label="新建角色" disabled>新建</button>
         </div>
         <ul id="character-list" aria-label="选择要编辑的角色" hidden></ul>
@@ -291,6 +291,7 @@
           </details>
           <details id="preview-section">
             <summary>试聊</summary>
+            <p class="muted">只用当前设定和下方选段，不读取共读对话。</p>
             <div class="field"><label for="preview-passage">试聊选段</label><textarea id="preview-passage" rows="2" maxlength="1800" placeholder="贴一段文字，听听这个角色会怎么读。"></textarea></div>
             <button type="button" id="preview-character" class="quiet">试聊当前设定</button>
             <p id="preview-result" class="result" aria-live="polite" aria-atomic="true"></p>
