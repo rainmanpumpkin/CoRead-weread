@@ -4,7 +4,7 @@ import path from 'node:path'
 import readline from 'node:readline'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { annotationTime, appendJsonl, booksDir, configuredConversationStore, inbox, indexLog, logRows, readJson, READING_TIMEOUT_MS, requestId, SQLITE_QUEUE_WAKE, validBookId, writeJson } from '../shared/data.js'
+import { annotationTime, appendJsonl, baseBookId, booksDir, configuredConversationStore, inbox, indexLog, logRows, readJson, READING_TIMEOUT_MS, requestId, SQLITE_QUEUE_WAKE, validBookId, writeJson } from '../shared/data.js'
 import { sweepStaleFiles } from '../shared/sweep.js'
 import { cleanNote, eligiblePassage, notePrompt } from './occasional-notes.js'
 import {
@@ -54,6 +54,11 @@ const sharesByThread = indexLog(annotationsFile, (threads, row) => {
   if (!threads.has(key)) threads.set(key, [])
   threads.get(key).push(row)
 })
+
+function successfulReply(id) {
+  const reply = store ? store.lastReply(id, 'success') : replyIndex().answered.get(id)
+  return reply && !reply.kind && reply.content?.trim() ? reply : undefined
+}
 
 let client
 let route
@@ -180,17 +185,26 @@ async function answer(entry, kind, id) {
   const history = threadMessages(key)
   let lastShare
   if (isAnnotation) lastShare = entry
-  else if (!history.length || profile.id === DEFAULT_CHARACTER.id) {
+  else {
     lastShare = store ? store.latestInThread('annotation', key, row => annotationTime(row) <= entry.timestamp)
       : shareBefore(sharesByThread().get(key), entry.timestamp)
   }
   if (isAnnotation && profile.id === DEFAULT_CHARACTER.id) {
     try {
-      const otherBooks = recall(entry.selectedText.slice(0, 40).trim(), entry, store)
+      const otherBooks = recall(entry.selectedText.slice(0, 40).trim(), entry, store, row => {
+        if (typeof row.requestId !== 'string') return false
+        const source = successfulReply(row.requestId)
+        return source && baseBookId(source.bookId) === baseBookId(row.bookId)
+      })
       if (otherBooks.length) prompt += `\n其他书的讨论摘记（只在相关时引用）：【阅读记忆】\n${otherBooks.join('\n')}`
     } catch (error) { console.warn('[跨书检索已跳过]', error.message) }
-  } else if (!isAnnotation && !history.length && lastShare) {
-    prompt = `之前分享的选段：${JSON.stringify(lastShare.selectedText)}\n读者说：${entry.content}`
+  } else if (!isAnnotation && lastShare) {
+    const sharedPassage = annotationPrompt(lastShare)
+    const alreadyInHistory = history.some(message => message.role === 'user' && message.content === sharedPassage)
+    if (!alreadyInHistory) {
+      const note = lastShare.userNote ? `\n当时的附言：${JSON.stringify(lastShare.userNote)}` : ''
+      prompt = `之前分享的选段：${JSON.stringify(lastShare.selectedText)}${note}\n读者说：${entry.content}`
+    }
   }
 
   let reply
@@ -204,9 +218,9 @@ async function answer(entry, kind, id) {
   const content = spokenReply(reply)
   const result = { reply: content ? replyRow(content, metadata)
     : replyRow('模型没有给出可显示的回复。可以重试。', { ...metadata, kind: 'error' }) }
-  if (profile.id === DEFAULT_CHARACTER.id && takeaway && validBookId(lastShare?.bookId)) {
+  if (content && profile.id === DEFAULT_CHARACTER.id && takeaway && validBookId(lastShare?.bookId)) {
     const { bookId, bookTitle, chapter, selectedText } = lastShare
-    result.takeaway = { bookId, bookTitle, chapter, selectedText, takeaway, timestamp: Math.floor(Date.now() / 1000) }
+    result.takeaway = { bookId, bookTitle, chapter, selectedText, takeaway, requestId: id, timestamp: Math.floor(Date.now() / 1000) }
   }
   return result
 }

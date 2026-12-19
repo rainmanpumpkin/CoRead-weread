@@ -713,7 +713,7 @@ test('sidebar chat stays in chat mode after a prior excerpt is prepended', { tim
   const profile = { ...roster.profiles[0], id: 'custom', name: '共读角色' }
   const context = { ...book, chapterUid: '101', characterId: profile.id }
   await fixture.write('characters.json', { ...roster, activeId: profile.id, profiles: [...roster.profiles, profile] })
-  await fixture.append('annotation', [{ ...context, id: 'excerpt', selectedText: '桌上还有收据。', receivedAt: now - 1 }])
+  await fixture.append('annotation', [{ ...context, id: 'excerpt', selectedText: '桌上还有收据。', userNote: '留意是谁签的字。', receivedAt: now - 1 }])
   await fixture.write(streams.annotation.cursor, 1)
   await fixture.append('chat', [{ ...context, id: 'direct', content: '你觉得她为什么留下收据？', timestamp: now },
     { ...context, id: 'statement', content: '我觉得她是有意留下收据的。', timestamp: now + 1 }])
@@ -722,8 +722,8 @@ test('sidebar chat stays in chat mode after a prior excerpt is prepended', { tim
     const request = await agent.request(i)
     assert.equal(request.payload.response_format, undefined)
     const prompt = request.payload.messages.at(-1).content
-    if (!i) assert.match(prompt, /之前分享的选段.*桌上还有收据[\s\S]+你觉得她为什么留下收据？/u)
-    else assert.equal(prompt, '我觉得她是有意留下收据的。')
+    assert.match(prompt, /之前分享的选段.*桌上还有收据[\s\S]+当时的附言.*留意是谁签的字/u)
+    assert.ok(prompt.endsWith(i ? '我觉得她是有意留下收据的。' : '你觉得她为什么留下收据？'))
     await agent.respond(request, '收据没有被扔掉，之后还能对账。')
   }
   await waitForCursors(fixture, agent, 1, 2)

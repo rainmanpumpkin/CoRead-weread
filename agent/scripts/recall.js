@@ -18,7 +18,7 @@ function* legacyRows(excludedBook) {
   }
 }
 
-export function recall(query, exclude = {}, store) {
+export function recall(query, exclude = {}, store, include = () => true) {
   const excludedBook = baseBookId(exclude.bookId)
   const excludedTitle = exclude.bookTitle?.replace(/\s+/g, '')
   const keywords = query.toLowerCase().split(/[\s，。？！、"'《》]+/).filter(word => word.length >= 2)
@@ -33,6 +33,7 @@ export function recall(query, exclude = {}, store) {
     const text = row.takeaway.toLowerCase()
     const score = keywords.filter(word => text.includes(word)).length
     if (!score || (results.length === 3 && score <= results[2].score)) continue
+    if (!include(row)) continue
     const index = results.findIndex(result => result.score < score)
     results.splice(index === -1 ? results.length : index, 0, { row, score })
     if (results.length > 3) results.pop()

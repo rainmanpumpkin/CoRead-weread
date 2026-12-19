@@ -53,6 +53,58 @@ test('native Gemini approval identifies the actual model and request URL', () =>
   assert.doesNotMatch(JSON.stringify(route('models/fixture-key')), /fixture-key/u)
 })
 
+test('continuation includes the exact same-scope passage and note, and recall requires a visible reply', { timeout: 12_000 }, async t => {
+  for (const backend of ['jsonl', 'sqlite']) await t.test(backend, { skip: backend === 'sqlite' && !sqliteSupported }, async child => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'coread-continuation-'))
+    child.after(() => rm(dir, { recursive: true, force: true }))
+    const calls = []
+    const provider = http.createServer(async (req, res) => {
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      const { messages } = JSON.parse(Buffer.concat(chunks))
+      calls.push(messages)
+      const prompt = messages.at(-1).content
+      const content = prompt.includes('FAILED-EXCERPT') ? '【TAKEAWAY】收据 HIDDEN-FAILURE' : prompt.includes('SUCCESS-EXCERPT')
+        ? 'Visible detail\n【TAKEAWAY】收据 VISIBLE-DETAIL' : 'Visible answer'
+      res.end(JSON.stringify({ choices: [{ message: { content } }] }))
+    }).listen(0, '127.0.0.1')
+    child.after(() => { provider.closeAllConnections(); return new Promise(resolve => provider.close(resolve)) })
+    await once(provider, 'listening')
+    const env = { COREAD_DATA_DIR: dir, COREAD_STORAGE: backend, COREAD_PORT: '0', COREAD_AUTH_TOKEN: 'fixture-token',
+      COREAD_PROVIDER: 'ollama', COREAD_API_BASE: `http://127.0.0.1:${provider.address().port}/v1`, COREAD_API_KEY: '' }
+    if (backend === 'sqlite') {
+      const imported = spawnSync(process.execPath, ['receiver/scripts/storage.js', 'import'], { env, encoding: 'utf8' })
+      assert.equal(imported.status, 0, imported.stderr)
+    }
+    const receiver = await launch(child, 'receiver/index.js', env, /http:\/\/127\.0\.0\.1:\d+/u)
+    const agent = await launch(child, 'agent/index.js', env, /已启动/u)
+    const headers = { 'Content-Type': 'application/json', 'X-CoRead-Token': env.COREAD_AUTH_TOKEN }
+    const get = route => fetch(`${receiver.match[0]}${route}`, { headers }).then(res => res.json())
+    const post = (route, body) => fetch(`${receiver.match[0]}${route}`, { headers, method: 'POST', body: JSON.stringify(body) })
+    const { active } = await get('/model-settings')
+    assert.equal((await post('/model-settings/approve', { route: active.route.id, revision: active.revision })).status, 200)
+    const book = { bookId: 'book-one', bookTitle: 'One', chapter: '序', chapterUid: '3' }
+    async function exchange(kind, scope, id, data) {
+      assert.equal((await post(`/${kind}`, { ...scope, ...data, id })).status, 200)
+      return waitFor(async () => (await get(`/state?bookId=${scope.bookId}`)).messages.find(row =>
+        row.role === 'assistant' && row.requestId === `${kind}:${id}`))
+    }
+    await exchange('annotation', book, 'visible', { selectedText: 'SUCCESS-EXCERPT', userNote: 'EXACT-NOTE' })
+    for (let i = 0; i < 9; i++) await exchange('chat', book, `chat-${i}`, { content: `Follow-up ${i}` })
+    const continuation = calls.at(-1).at(-1).content
+    assert.match(continuation, /SUCCESS-EXCERPT[\s\S]*EXACT-NOTE[\s\S]*Follow-up 8/u)
+    await exchange('chat', { ...book, chapterUid: '4' }, 'other-chapter', { content: 'Other chapter follow-up' })
+    assert.doesNotMatch(JSON.stringify(calls.at(-1)), /EXACT-NOTE|SUCCESS-EXCERPT/u)
+    const failure = await exchange('annotation', book, 'failed', { selectedText: 'FAILED-EXCERPT' })
+    assert.equal(failure.kind, 'error')
+    await exchange('annotation', { ...book, bookId: 'book-two', bookTitle: 'Two' }, 'next-book', { selectedText: '收据' })
+    const otherBook = calls.at(-1).at(-1).content
+    assert.match(otherBook, /VISIBLE-DETAIL/u)
+    assert.doesNotMatch(otherBook, /HIDDEN-FAILURE|EXACT-NOTE/u)
+    await agent.stop()
+  })
+})
+
 test('a model-only change holds interrupted and queued work on both stores until approval', { timeout: 10_000 }, async t => {
   for (const backend of ['jsonl', 'sqlite']) await t.test(backend, { skip: backend === 'sqlite' && !sqliteSupported }, async child => {
     const dir = await mkdtemp(path.join(tmpdir(), 'coread-model-change-'))
