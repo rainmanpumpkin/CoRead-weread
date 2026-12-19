@@ -115,7 +115,16 @@ export function indexLog(file, add, create = () => new Map()) {
 }
 
 export function appendJsonl(file, value) {
-  fs.appendFileSync(file, JSON.stringify(value) + '\n', { mode: 0o600 })
+  const line = JSON.stringify(value) + '\n'
+  const fd = fs.openSync(file, 'a+', 0o600)
+  try {
+    const { size } = fs.fstatSync(fd)
+    // Keep an existing EOF row (or damaged fragment) separate from the new record.
+    const separator = size && readRange(fd, size - 1, size)[0] !== newline ? '\n' : ''
+    fs.appendFileSync(fd, separator + line)
+  } finally {
+    fs.closeSync(fd)
+  }
 }
 
 export const rowId = (row, index) => row.id || `legacy-${index}`

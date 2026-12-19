@@ -4,7 +4,7 @@ import { mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
-import { appendJsonl, baseBookId, chapterKey, indexLog, readJsonl, validBookId, writeJson } from './data.js'
+import { appendJsonl, baseBookId, chapterKey, indexLog, readJsonl, rowId, validBookId, writeJson } from './data.js'
 
 test('normalizing WeRead suffixes preserves a nonempty, stable book key', () => {
   for (let n = 0; n < 160; n++) {
@@ -97,6 +97,29 @@ test('incremental jsonl reads always equal a full re-parse across appends, inval
       assert.deepEqual(readJsonl(file), expected, `seed ${seed} step ${step}`)
       assert.deepEqual(getIndex(), new Map(expected.map(row => [row.id, row])))
     }
+  }
+})
+
+test('append preserves unterminated legacy rows and isolates a damaged tail without changing its bytes', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'coread-jsonl-tail-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const row = { text: '末尾的旧记录' }
+  const tails = [Buffer.from(JSON.stringify(row)), Buffer.from([0x7b, 0x22, 0xe4, 0xb8])]
+  const first = { text: 'previous legacy row' }
+  const next = { id: 'new', text: 'new row' }
+  for (const [index, tail] of tails.entries()) {
+    const file = path.join(dir, `${index}.jsonl`)
+    const prefix = Buffer.concat([Buffer.from(JSON.stringify(first) + '\n'), tail])
+    const legacy = index === 0 ? [first, row] : [first]
+    await writeFile(file, prefix)
+    const getIndex = indexLog(file, (rows, value, ordinal) => rows.set(rowId(value, ordinal), value))
+    assert.deepEqual(readJsonl(file), legacy)
+    getIndex()
+
+    appendJsonl(file, next)
+    assert.deepEqual(fs.readFileSync(file), Buffer.concat([prefix, Buffer.from(`\n${JSON.stringify(next)}\n`)]))
+    assert.deepEqual(readJsonl(file), [...legacy, next])
+    assert.deepEqual([...getIndex()], [...legacy.map((value, ordinal) => [`legacy-${ordinal}`, value]), ['new', next]])
   }
 })
 
