@@ -117,25 +117,47 @@ function activeModel(status = freshAgent()) {
 
 function connectionStatus(status, model) {
   if (!status) return 'offline'
-  if (['approval', 'unconfigured', 'restart'].includes(model.state)) return model.state
+  if (['approval', 'unconfigured', 'restart', 'legacy'].includes(model.state)) return model.state
   return status.busy ? 'working' : 'ready'
 }
 
 const conversation = store ? book => store.history(book) : readerHistory(ANNOTATIONS, CHAT_INPUT, CHAT_OUTPUT)
 const historyRevisions = new WeakMap()
 
-function stateHistory(bookId, knownRevision) {
-  const messages = conversation(bookId)
+function stateHistory(messages, knownRevision) {
   if (knownRevision === null) return { messages }
   if (!historyRevisions.has(messages)) historyRevisions.set(messages, randomUUID())
   const historyRevision = historyRevisions.get(messages)
   return knownRevision === historyRevision ? { historyRevision, historyUnchanged: true } : { historyRevision, messages }
 }
+
+function exchangeState(bookId, messages) {
+  const pending = []
+  const retryable = []
+  const positions = !store && { annotation: readQueueCursor('annotation'), chat: readQueueCursor('chat') }
+  const replies = !store && repliesByRequest()
+  for (const message of messages) {
+    if (message.role === 'assistant') {
+      if (message.kind !== 'error' || !message.requestId) continue
+      const { entry, stream } = originalMessage(message.requestId)
+      if (entry && baseBookId(entry.bookId) === bookId && !acceptedMessage(stream, retryId(message.requestId))) retryable.push(message.requestId)
+      continue
+    }
+    const id = message.requestId
+    const { entry, stream, index } = originalMessage(id)
+    if (!entry) continue
+    const queued = store ? store.isPending(stream, id) : index >= positions[stream] && !replies.answered.has(id) && !replies.failed.has(id)
+    if (queued) pending.push(id)
+  }
+  return { pending, retryable }
+}
 const inputFiles = { annotation: ANNOTATIONS, chat: CHAT_INPUT }
+const cursors = { annotation: inbox('.agent_cursor'), chat: inbox('.chat_input_cursor') }
+const readQueueCursor = kind => Math.max(0, Number.parseInt(readJson(cursors[kind]), 10) || 0)
 const messagesByFile = new Map(Object.entries(inputFiles).map(([kind, file]) => [kind, indexLog(file, (index, row, position) => {
   index.ids.add(row.id)
   const key = rowId(row, position)
-  if (!index.originals.has(key)) index.originals.set(key, row)
+  if (!index.originals.has(key)) index.originals.set(key, { entry: row, index: position })
 }, () => ({ ids: new Set(), originals: new Map() }))]))
 const repliesByRequest = indexLog(CHAT_OUTPUT, (index, row) => {
   index[row.kind === 'error' ? 'failed' : 'answered'].set(row.requestId, row)
@@ -205,7 +227,7 @@ function acceptedMessage(kind, id) {
 function sendReceipt(res, kind, id) {
   const entry = acceptedMessage(kind, id)
   const accepted = entry && { requestId: `${kind}:${id}`, ...bookContext(entry), characterId: characterId(entry) }
-  return json(res, 200, { ok: true, accepted })
+  return json(res, 200, { ok: true, protocol: 2, accepted })
 }
 
 function originalMessage(requestId) {
@@ -213,21 +235,24 @@ function originalMessage(requestId) {
   const kind = requestId.slice(0, separator)
   const id = requestId.slice(separator + 1)
   const stream = kind === 'annotation' ? 'annotation' : 'chat'
-  const entry = store ? store.original(stream, id) : messagesByFile.get(stream)().originals.get(id)
-  return { entry, stream }
+  const stored = store ? { entry: store.original(stream, id) } : messagesByFile.get(stream)().originals.get(id)
+  return { ...stored, stream }
 }
+
+const retryId = requestId => `retry-${createHash('sha256').update(requestId).digest('hex')}`
 
 function retryMessage(data, now) {
   const failed = store ? store.lastReply(data.requestId, 'error') : repliesByRequest().failed.get(data.requestId)
   if (!failed || baseBookId(failed.bookId) !== baseBookId(data.bookId)) return false
   const { entry, stream } = originalMessage(failed.requestId)
-  if (!entry) return false
-  const id = `retry-${createHash('sha256').update(failed.requestId).digest('hex')}`
+  if (!entry || baseBookId(entry.bookId) !== baseBookId(data.bookId)) return false
+  const id = retryId(failed.requestId)
   // Repeated clicks on the same failure refer to the same queued retry.
-  return recordMessage(stream, { id }, {
+  recordMessage(stream, { id }, {
     ...entry, retryOf: failed.requestId,
     ...(stream === 'annotation' ? { receivedAt: now } : { timestamp: now }),
   })
+  return { stream, id }
 }
 
 function enqueueCharacterJob(data, now) {
@@ -281,9 +306,11 @@ const server = http.createServer(async (req, res) => {
     try {
       const status = freshAgent()
       const model = activeModel(status)
-      return json(res, 200, { agent: connectionStatus(status, model), enabled: settings().enabled, character,
-        model,
-        ...stateHistory(bookId, searchParams.get('historyRevision')) })
+      const agent = connectionStatus(status, model)
+      const messages = conversation(bookId)
+      return json(res, 200, { agent, enabled: settings().enabled, character, model, protocol: 2,
+        ...(searchParams.get('exchangeState') === '1' && { exchanges: exchangeState(bookId, messages) }),
+        ...stateHistory(messages, searchParams.get('historyRevision')) })
     } catch (error) {
       console.error('[storage]', error.code || 'Could not read history')
       return json(res, 500, { error: 'Could not read history' })
@@ -305,7 +332,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && req.url === '/characters') {
     const roster = characters()
     const profiles = [findCharacter(DEFAULT_CHARACTER.id, roster), ...roster.profiles.filter(profile => profile.id !== DEFAULT_CHARACTER.id)]
-    return json(res, 200, { activeId: roster.activeId, profiles: profiles.map(characterSummary) })
+    return json(res, 200, { protocol: 2, activeId: roster.activeId, profiles: profiles.map(characterSummary) })
   }
   const profileId = req.url.match(/^\/characters\/([a-z\d-]+)$/)?.[1]
   if (req.method === 'GET' && profileId) {
@@ -355,7 +382,9 @@ const server = http.createServer(async (req, res) => {
         approveRoute(status.route.id)
         return json(res, 200, { active: activeModel() })
       }
+      case '/annotation?receipt=2':
       case '/annotation': {
+        if (activeModel().state === 'legacy') return json(res, 412, { error: 'Assistant version mismatch' })
         const context = bookContext(data)
         const selectedText = text(data.selectedText, 4_000)
         const userNote = text(data.userNote, 4_000)
@@ -366,10 +395,12 @@ const server = http.createServer(async (req, res) => {
           selectedText, userNote, receivedAt: now, characterId: profile.id })) {
           return json(res, 400, { error: 'Invalid annotation' })
         }
-        if (data.receipt === true) return sendReceipt(res, 'annotation', id)
+        if (req.url === '/annotation?receipt=2' || data.receipt === true) return sendReceipt(res, 'annotation', id)
         break
       }
+      case '/chat?receipt=2':
       case '/chat': {
+        if (activeModel().state === 'legacy') return json(res, 412, { error: 'Assistant version mismatch' })
         const content = text(data.content, 4_000)
         const context = bookContext(data) || {}
         const roster = characters()
@@ -378,14 +409,17 @@ const server = http.createServer(async (req, res) => {
         if (!id || !character || !content || !recordMessage('chat', data, { ...context, role: 'user', content, timestamp: now, characterId: character.id })) {
           return json(res, 400, { error: 'Invalid message' })
         }
-        if (data.receipt === true) return sendReceipt(res, 'chat', id)
+        if (req.url === '/chat?receipt=2' || data.receipt === true) return sendReceipt(res, 'chat', id)
         break
       }
-      case '/retry':
-        if (typeof data.requestId !== 'string' || !retryMessage(data, now)) {
-          return json(res, 400, { error: 'Invalid retry' })
-        }
+      case '/retry?receipt=2':
+      case '/retry': {
+        if (activeModel().state === 'legacy') return json(res, 412, { error: 'Assistant version mismatch' })
+        const retry = typeof data.requestId === 'string' && retryMessage(data, now)
+        if (!retry) return json(res, 400, { error: 'Invalid retry' })
+        if (req.url === '/retry?receipt=2') return sendReceipt(res, retry.stream, retry.id)
         break
+      }
       case '/reading':
         recordReading(data, now)
         break
@@ -415,7 +449,7 @@ const server = http.createServer(async (req, res) => {
         break
       }
       case '/character-jobs': {
-        if (!['ready', 'legacy'].includes(activeModel().state)) return json(res, 503, { error: 'Agent unavailable' })
+        if (activeModel().state !== 'ready') return json(res, 503, { error: 'Agent unavailable' })
         const id = enqueueCharacterJob(data, now)
         return id ? json(res, 202, { id }) : json(res, 400, { error: 'Invalid character request' })
       }

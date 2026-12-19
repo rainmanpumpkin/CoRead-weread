@@ -75,6 +75,7 @@ test('state preserves book isolation, legacy keys, timestamp ties, and freshness
   assert.equal(metadataOnly.historyUnchanged, true)
   assert.ok(!('messages' in metadataOnly))
 
+  const exchanges = bookId => fetch(`${endpoint}/state?bookId=${bookId}&exchangeState=1`, { headers }).then(res => res.json()).then(state => state.exchanges)
   for (let seed = 0; seed < 12; seed++) {
     const context = { bookId: `book-retry-${seed}` }
     const route = seed % 2 ? '/chat' : '/annotation'
@@ -85,13 +86,21 @@ test('state preserves book isolation, legacy keys, timestamp ties, and freshness
     const originals = await send(() => post(route, payload))
     assert.ok(originals.every(response => response.status === 200))
     const requestId = `${route.slice(1)}:${id}`
-    await appendFile(target, JSON.stringify({ ...context, requestId, timestamp: Date.now(), kind: 'error' }) + '\n')
+    assert.deepEqual(await exchanges(context.bookId), { pending: [requestId], retryable: [] })
+    if (seed === 0) {
+      // Keep the failure visible while its input falls out of the last 100 rows.
+      const older = Array.from({ length: 100 }, (_, i) => JSON.stringify({ ...context, role: 'assistant', timestamp: Date.now() + i }))
+      await appendFile(target, older.join('\n') + '\n')
+    }
+    await appendFile(target, JSON.stringify({ ...context, role: 'assistant', requestId, timestamp: Date.now() + 100, kind: 'error' }) + '\n')
+    assert.deepEqual(await exchanges(context.bookId), { pending: [], retryable: [requestId] })
     const retries = await send(() => post('/retry', { ...context, requestId }))
     assert.ok(retries.every(response => response.status === 200))
     const relevant = (await readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line)).filter(row => row.bookId === context.bookId)
     assert.equal(relevant.length, 2)
     assert.equal(relevant[0].id, id)
     assert.equal(relevant[1].retryOf, requestId)
+    assert.ok(!(await exchanges(context.bookId)).retryable.includes(requestId))
     assert.equal(relevant[1].content ?? relevant[1].selectedText, payload[seed % 2 ? 'content' : 'selectedText'])
   }
 
@@ -168,6 +177,27 @@ test('a receiver-only restart sends changed history under the same row key', { t
   const unchanged = await state(afterRestart.historyRevision)
   assert.equal(unchanged.historyUnchanged, true)
   assert.equal(unchanged.messages, undefined)
+})
+
+test('receiver holds reading content when an incompatible assistant is running', async t => {
+  const { inbox, token, start, fetch } = await restartableReceiver(t)
+  await start()
+  const headers = { 'Content-Type': 'application/json', 'X-CoRead-Token': token }
+  const bookId = 'fixture-book'
+  const heartbeat = path.join(inbox, 'agent-status.json')
+  await writeFile(heartbeat, JSON.stringify({ busy: false, updatedAt: Date.now() }))
+  const state = async () => (await fetch(`/state?bookId=${bookId}&exchangeState=1`, { headers })).json()
+  const post = (route, body) => fetch(`${route}?receipt=2`, { method: 'POST', headers, body: JSON.stringify({ bookId, ...body }) })
+  assert.equal((await state()).agent, 'legacy')
+  assert.equal((await post('/annotation', { id: 'share', selectedText: 'Passage' })).status, 412)
+  assert.equal((await post('/chat', { id: 'chat', content: 'Follow-up' })).status, 412)
+  assert.equal((await post('/retry', { requestId: 'chat:older' })).status, 412)
+  assert.deepEqual((await state()).messages, [])
+
+  await rm(heartbeat)
+  const accepted = await (await post('/annotation', { id: 'share', selectedText: 'Passage' })).json()
+  assert.equal(accepted.accepted.requestId, 'annotation:share')
+  assert.deepEqual((await state()).exchanges.pending, ['annotation:share'])
 })
 
 test('receiver replays the first accepted body per stream across process restarts', { timeout: 8_000 }, async t => {

@@ -177,6 +177,7 @@ function prepareStore(db, wakeFile) {
   const replyQueries = new Map(Object.entries({ any: '', error: 'AND error = 1', success: 'AND error = 0' })
     .map(([state, filter]) => [state, db.prepare(`SELECT payload FROM entry WHERE stream = 2 AND request = ? ${filter} ORDER BY ordinal DESC LIMIT 1`)]))
   const completed = db.prepare('SELECT 1 FROM entry WHERE stream = 2 AND request = ? LIMIT 1')
+  const queued = db.prepare('SELECT 1 FROM entry JOIN cursor USING (stream) WHERE entry.stream = ? AND request = ? AND ordinal >= position LIMIT 1')
   const thread = db.prepare('SELECT payload FROM entry INDEXED BY entry_thread WHERE stream = 2 AND error = 0 AND section = ? ORDER BY ordinal DESC LIMIT ?')
   const inputThread = db.prepare('SELECT payload FROM entry INDEXED BY entry_input_thread WHERE stream < 2 AND stream = ? AND section = ? ORDER BY ordinal DESC')
   // Keep cursor (two rows) outermost even without SQLite planner statistics.
@@ -285,6 +286,7 @@ function prepareStore(db, wakeFile) {
     },
     original: (kind, id) => fromRow(original.get(streamNumber(kind), key(id))),
     request: (kind, id) => fromRow(request.get(streamNumber(kind), key(id))),
+    isPending: (kind, id) => Boolean(queued.get(streamNumber(kind), key(id)) && !completed.get(key(id))),
     lastReply: (id, state = 'any') => fromRow(replyQueries.get(state).get(key(id))),
     thread(section, limit = 8) {
       const value = typeof section === 'string' ? section : threadKey(section)

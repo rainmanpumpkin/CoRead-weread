@@ -5,8 +5,30 @@ let occasionalNotes
 let settingsRead
 let settingsWrite = Promise.resolve()
 let captureWrite = Promise.resolve()
+let exchangesWrite = Promise.resolve()
 
 function captureKey(windowId) { return `characterReferences:${windowId}` }
+const exchangesKey = windowId => `readerExchanges:${windowId}`
+
+async function exchanges(windowId) {
+  const key = exchangesKey(windowId)
+  const entries = (await chrome.storage.session.get(key))[key] || []
+  return entries.filter(entry => Date.now() - entry.at < 60 * 60_000)
+}
+
+function updateExchanges(windowId, change) {
+  const update = exchangesWrite.then(async () => {
+    const current = await exchanges(windowId)
+    await chrome.storage.session.set({ [exchangesKey(windowId)]: change(current).slice(-32) })
+  })
+  exchangesWrite = update.catch(() => {})
+  return update
+}
+
+function rememberExchange(windowId, bookId, tabId, requestId) {
+  return updateExchanges(windowId, entries => [...entries.filter(entry => entry.requestId !== requestId),
+    { bookId, tabId, requestId, at: Date.now() }])
+}
 
 async function captures(windowId) {
   const key = captureKey(windowId)
@@ -26,6 +48,7 @@ function updateCaptures(windowId, change) {
 
 chrome.windows.onRemoved.addListener(windowId => {
   captureWrite = captureWrite.then(() => chrome.storage.session.remove(captureKey(windowId))).catch(() => {})
+  exchangesWrite = exchangesWrite.then(() => chrome.storage.session.remove(exchangesKey(windowId))).catch(() => {})
 })
 
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(console.warn)
@@ -70,23 +93,41 @@ function sameChapter(left, right) {
     left.chapter === right.chapter && left.chapterUid === right.chapterUid && (right.chapterUid || left.view === right.view))
 }
 
-function sendStatus(kind, id) {
-  return request(`/request-status?${new URLSearchParams({ kind, id })}`)
+function incompatible() { return Object.assign(new Error('Receiver version mismatch'), { status: 426 }) }
+
+async function receiptRequest(path, body) {
+  const receipt = await request(path, body).catch(error => {
+    if (error.status === 404) throw incompatible()
+    throw error
+  })
+  if (receipt.protocol !== 2) throw incompatible()
+  return receipt
+}
+
+async function sendStatus(kind, id) {
+  return receiptRequest(`/request-status?${new URLSearchParams({ kind, id })}`)
 }
 
 async function handleMessage(message, sender) {
   if (sender.url === sidebarUrl) {
-    if (message.action === 'version') return { version: chrome.runtime.getManifest().version, token: true }
+    if (message.action === 'version') return { version: chrome.runtime.getManifest().version, protocol: 2 }
     if (message.action === 'state') {
       const reader = await readingTab(message.windowId)
       const bookId = reader?.bookId || ''
-      const query = new URLSearchParams({ bookId })
+      const query = new URLSearchParams({ bookId, exchangeState: '1' })
       if (typeof message.historyRevision === 'string') {
         query.set('historyRevision', message.historyBookId === bookId ? message.historyRevision : '')
       }
       const [context, state] = await Promise.all([readingContext(reader), request(`/state?${query}`)])
+      if (state.protocol !== 2) throw incompatible()
+      await exchangesWrite
+      const initiated = (await exchanges(message.windowId).catch(() => [])).filter(entry => entry.bookId === bookId && entry.tabId === reader?.tab.id)
       return { ...state, bookId, readerReady: Boolean(context?.chapter || context?.chapterUid), readerTabId: reader?.tab.id,
-        readerContext: context }
+        readerContext: context, initiated: initiated.map(entry => entry.requestId) }
+    }
+    if (message.action === 'seenReplies') {
+      await updateExchanges(message.windowId, entries => entries.filter(entry => !message.ids.includes(entry.requestId)))
+      return true
     }
     if (message.action === 'reloadReader') {
       const reader = await readingTab(message.windowId)
@@ -122,23 +163,24 @@ async function handleMessage(message, sender) {
       return request('/character-jobs', job)
     }
     if (message.action === 'chat') {
+      const receipt = await sendStatus('chat', message.id)
+      if (receipt.accepted) return receipt
       const reader = await readingTab(message.windowId)
       const context = await readingContext(reader)
       const matches = (reader?.bookId || '') === message.bookId && (!reader ||
         reader.tab.id === message.readerTabId && sameChapter(message.context, context))
-      if (!matches) {
-        const receipt = await sendStatus('chat', message.id)
-        if (receipt.accepted) return receipt
-        throw Object.assign(new Error('Reader destination changed'), { status: 409 })
-      }
-      return request('/chat', { ...message.context, bookId: message.bookId, id: message.id, content: message.content,
-        characterId: message.characterId, receipt: true })
+      if (!matches) throw Object.assign(new Error('Reader destination changed'), { status: 409 })
+      await rememberExchange(message.windowId, message.bookId, reader?.tab.id, `chat:${message.id}`).catch(() => {})
+      return receiptRequest('/chat?receipt=2', { ...message.context, bookId: message.bookId, id: message.id, content: message.content,
+        characterId: message.characterId })
     }
     if (message.action === 'chatStatus') return sendStatus('chat', message.id)
     if (message.action === 'retry') {
       const reader = await readingTab(message.windowId)
       if ((reader?.bookId || '') !== message.bookId) return null
-      return request('/retry', { requestId: message.requestId, bookId: message.bookId })
+      const result = await receiptRequest('/retry?receipt=2', { requestId: message.requestId, bookId: message.bookId })
+      if (result.accepted) await rememberExchange(message.windowId, message.bookId, reader?.tab.id, result.accepted.requestId).catch(() => {})
+      return result
     }
     return null
   }
@@ -146,12 +188,18 @@ async function handleMessage(message, sender) {
   const bookId = bookIdFromUrl(sender.url)
   if (!bookId || sender.frameId !== 0 || !sender.tab?.id) return null
   if (message.action === 'annotationTarget') {
-    const { activeId, profiles } = await request('/characters')
+    const { protocol, activeId, profiles } = await request('/characters')
+    if (protocol !== 2) throw incompatible()
     const profile = profiles.find(profile => profile.id === activeId) || profiles.find(profile => profile.id === 'default')
     return profile && { id: profile.id, name: profile.name }
   }
   if (message.action === 'annotationStatus') return sendStatus('annotation', message.id)
-  if (message.action === 'annotation') return request('/annotation', { ...message.data, bookId, receipt: true })
+  if (message.action === 'annotation') {
+    const receipt = await sendStatus('annotation', message.data.id)
+    if (receipt.accepted) return receipt
+    await rememberExchange(sender.tab.windowId, bookId, sender.tab.id, `annotation:${message.data.id}`).catch(() => {})
+    return receiptRequest('/annotation?receipt=2', { ...message.data, bookId })
+  }
   if (message.action === 'captureCharacterReference') {
     const { selectedText, bookTitle, chapter, chapterUid } = message.data
     const text = selectedText.trim().slice(0, 900)

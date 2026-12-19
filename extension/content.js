@@ -131,7 +131,7 @@ function showAnnotationPopup(anchor, selectedText, view) {
   }
   function cancelPopup() {
     removePopup()
-    if (anchor.isConnected && anchor.getClientRects().length) anchor.focus()
+    if (anchor.isConnected && anchor.getClientRects().length) anchor.focus({ preventScroll: true })
   }
   function setBusy(value) {
     busy = value
@@ -197,6 +197,8 @@ function showAnnotationPopup(anchor, selectedText, view) {
   })
   function showSendError(reply) {
     if (reply?.status === 401) status.textContent = '请在侧栏的「连接设置」完成配对，再回到这里发送。选段和想法已保留。'
+    else if (reply?.status === 412) status.textContent = '请启动与接收端配套的共读助手。选段和想法已保留。'
+    else if (reply?.status === 426) status.textContent = '请启动与扩展配套的接收端。选段和想法已保留。'
     else status.textContent = globalThis.chrome?.runtime?.id ? '发送结果未确认。选段和想法已保留，可再次发送确认。' : reloadHint
   }
   document.body.appendChild(panel)

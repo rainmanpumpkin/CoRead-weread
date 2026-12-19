@@ -28,6 +28,8 @@ let readerTabId
 let readerContext
 let readerReady
 let seenMessageKeys
+const announcedRequests = new Set()
+let transcript
 let reloadTarget
 const renderedRows = new Map()
 let historyRevision = ''
@@ -54,22 +56,26 @@ function clearReplyStatus() {
   if (replyStatus.textContent) replyStatus.textContent = ''
 }
 
-function announceReplies(items) {
+function announceReplies(items, initiated = []) {
   if (!seenMessageKeys) {
-    // The first snapshot in a view is history, even when it reuses the current rows.
     seenMessageKeys = new Set(renderedRows.keys())
-    return
   }
   if (!items) return
   const updates = []
+  const confirmed = []
   for (const message of items) {
-    if (seenMessageKeys.has(message.key)) continue
+    const ours = initiated.includes(message.requestId)
+    const seen = seenMessageKeys.has(message.key)
     seenMessageKeys.add(message.key)
     if (message.role !== 'assistant' || message.kind === 'note') continue
+    if (ours) confirmed.push(message.requestId)
+    if (seen && !ours || announcedRequests.has(message.requestId)) continue
+    if (message.requestId) announcedRequests.add(message.requestId)
     const label = message.kind === 'error' ? '回复失败。' : `${message.characterName || '共读搭子'}：`
     updates.push(`${label}${message.content}`)
   }
   if (updates.length) replyStatus.textContent = updates.join('\n')
+  if (confirmed.length) void request('seenReplies', { ids: confirmed }).catch(() => {})
 }
 
 function showPairingError() {
@@ -289,12 +295,13 @@ function paragraph(text, className = '') {
   return element
 }
 
-function messageRow(targetBook, message, action, control) {
+function messageRow(targetBook, message, action, control, progress) {
   const article = document.createElement('article')
   article.className = message.kind === 'note' ? 'note' : message.role
   if (message.role === 'annotation') {
     article.append(paragraph(message.content, 'muted'), paragraph(message.selectedText))
     if (message.userNote) article.append(paragraph(message.userNote, 'muted'))
+    if (progress) article.append(paragraph(progress, 'muted'))
     return { article }
   }
 
@@ -317,6 +324,7 @@ function messageRow(targetBook, message, action, control) {
     article.append(meta)
   }
   article.append(paragraph(message.content))
+  if (progress) article.append(paragraph(progress, 'muted'))
   if (action === 'retry') {
     control ??= retryButton(targetBook, message.requestId)
     article.append(control)
@@ -333,16 +341,20 @@ function retryButton(targetBook, requestId) {
     if (button.getAttribute('aria-disabled') === 'true') return
     button.setAttribute('aria-disabled', 'true')
     button.setAttribute('aria-busy', 'true')
+    button.setAttribute('aria-label', '正在重试')
     button.textContent = '重试中…'
     try {
       await request('retry', { requestId, bookId: targetBook })
-      if (bookId === targetBook && button.isConnected) feedback.textContent = ''
+      button.textContent = '已接收'
+      button.setAttribute('aria-label', '重试已接收')
+      button.removeAttribute('aria-busy')
       refresh()
-    } catch {
-      if (bookId === targetBook && button.isConnected) feedback.textContent = '重试失败，请确认共读助手已启动'
+    } catch (error) {
+      const label = { 412: '请启动配套助手后重试', 426: '请启动配套接收端后重试' }[error.status] || '重试失败，再试一次'
+      button.textContent = label
+      button.setAttribute('aria-label', label)
       button.removeAttribute('aria-disabled')
       button.removeAttribute('aria-busy')
-      button.textContent = '重试'
     }
   })
   return button
@@ -375,6 +387,11 @@ function render(state) {
   if (!renderedRows.size && !changedBook) messages.replaceChildren()
   const originals = new Map(state.messages.filter(message => message.role !== 'assistant').map(message => [message.requestId, message]))
   const retried = new Set(state.messages.map(message => message.retryOf).filter(Boolean))
+  const pending = new Set(state.exchanges?.pending)
+  const retryable = state.exchanges && new Set(state.exchanges.retryable)
+  const progress = { offline: '已接收 · 等待助手启动', restart: '已接收 · 等待助手重启',
+    legacy: '已接收 · 等待配套助手', approval: '已接收 · 等待确认模型',
+    unconfigured: '已接收 · 等待配置模型' }[state.agent] || '已接收 · 等待回复'
   const visible = new Set(state.messages.map(message => message.key))
   for (const [key, row] of renderedRows) {
     if (visible.has(key)) continue
@@ -387,16 +404,17 @@ function render(state) {
   for (const message of state.messages) {
     const original = originals.get(message.requestId)
     const remember = message.role === 'assistant' && !message.kind && (original?.userNote || original?.role === 'user')
-    const retry = message.kind === 'error' && message.requestId && original && !retried.has(message.requestId)
+    const retry = message.kind === 'error' && message.requestId && (retryable ? retryable.has(message.requestId) : original && !retried.has(message.requestId))
     const action = remember ? 'memory' : retry ? 'retry' : ''
     const actionKey = action && JSON.stringify([action, message.requestId, message.characterId])
+    const rowProgress = message.role !== 'assistant' && pending.has(message.requestId) ? progress : ''
     const signature = JSON.stringify([message.role, message.kind, message.content, message.selectedText, message.userNote,
-      message.characterName, message.characterId, message.requestId, action])
+      message.characterName, message.characterId, message.requestId, action, rowProgress])
     let row = renderedRows.get(message.key)
     if (row?.signature !== signature) {
       const control = row?.actionKey === actionKey ? row.control : undefined
       if (control && control === focused) focus = control
-      const replacement = { ...messageRow(bookId, message, action, control), signature, actionKey }
+      const replacement = { ...messageRow(bookId, message, action, control, rowProgress), signature, actionKey }
       if (row?.article === next) next = next.nextElementSibling
       row?.article.remove()
       renderedRows.set(message.key, replacement)
@@ -453,7 +471,7 @@ async function refresh() {
     const stale = Boolean(state.bookId) && state.readerReady === false
     let text = { ready: '已连接', working: '正在回复…', offline: '请启动共读助手',
       unconfigured: '请在连接设置中配置模型 API', approval: '请在连接设置中确认模型',
-      restart: '请重启共读助手' }[state.agent] || '正在连接…'
+      restart: '请重启共读助手', legacy: '请启动与接收端配套的共读助手' }[state.agent] || '正在连接…'
     if (stale && state.agent === 'ready') text = '选段前请刷新阅读页'
     showStatus(text)
     const { bookId: readerBookId, readerTabId: nextTabId } = state
@@ -467,9 +485,10 @@ async function refresh() {
       notes.checked = state.enabled
     }
     setCharacter(state.character)
-    if (Array.isArray(state.messages)) render(state)
+    if (Array.isArray(state.messages)) transcript = state.messages
+    render({ ...state, messages: transcript })
     showChatTarget()
-    announceReplies(state.messages)
+    announceReplies(transcript, state.initiated)
     historyRevision = state.historyRevision || ''
     if (!avatarLoaded && character) {
       const requested = character
@@ -487,7 +506,7 @@ async function refresh() {
       showPairingError()
       if (pairingAttempt) feedback.textContent = '配对令牌无效，请重新粘贴或选择令牌文件。'
     } else {
-      showStatus(error?.status ? `接收端返回错误（HTTP ${error.status}）` : '无法连接本机接收端')
+      showStatus(error?.status === 426 ? '请启动与扩展配套的接收端' : error?.status ? `接收端返回错误（HTTP ${error.status}）` : '无法连接本机接收端')
       if (pairingAttempt) feedback.textContent = '令牌已保存，接收端暂时无法连接。'
     }
     pairingAttempt = false
@@ -544,12 +563,16 @@ async function submit(event) {
     drafts.delete(targetBook)
     if (bookId === targetBook) {
       input.value = ''
-      feedback.textContent = result.accepted ? '已接收，等待回复。' : ''
+      feedback.textContent = result.accepted ? '已接收。' : ''
     }
     refresh()
   } catch (error) {
-    const text = error?.status === 401 ? '需要配对令牌，请先在上方「连接设置」中粘贴令牌。' : error?.status === 409
-      ? '阅读位置已变化。回到原章节可重试；修改草稿可发为新消息。' : '发送结果未确认。草稿已保留，可再次发送确认。'
+    const text = {
+      401: '需要配对令牌，请先在上方「连接设置」中粘贴令牌。',
+      409: '阅读位置已变化。回到原章节可重试；修改草稿可发为新消息。',
+      412: '请启动与接收端配套的共读助手。草稿已保留。',
+      426: '请启动与扩展配套的接收端。草稿已保留。',
+    }[error?.status] || '发送结果未确认。草稿已保留，可再次发送确认。'
     drafts.set(targetBook, { ...(drafts.get(targetBook) || target), text: target.text, error: text })
     if (error?.status === 401 && bookId === targetBook) {
       pairing.open = true
@@ -654,15 +677,13 @@ notes.addEventListener('change', async () => {
   }
 })
 
-// A changed sidebar file can load while Chrome still runs the previous
-// background worker, which silently lacks the token header. Ask the worker
-// whether it is the new one; if not, say so instead of showing a bare 401.
+// Chrome can load a new sidebar before it restarts the extension worker.
 async function start() {
   const [window, reply] = await Promise.all([
     chrome.windows.getCurrent(), chrome.runtime.sendMessage({ action: 'version' }).catch(() => null),
   ])
   windowId = window.id
-  staleWorker = !reply?.ok || reply.data?.token !== true
+  staleWorker = !reply?.ok || reply.data?.protocol !== 2
   if (staleWorker) {
     status.textContent = '请重新加载扩展'
     feedback.textContent = '请在 chrome://extensions 重新加载 CoRead。'

@@ -7,7 +7,7 @@
 需要 **Node.js 22.9+**、**桌面 Chrome 127+**，以及一个 OpenAI 兼容接口、Google Gemini 原生接口或 Anthropic Claude 原生接口。扩展不适用于 Android 上的 Chrome 或微信读书 App。
 
 ```bash
-git clone https://github.com/rainmanpumpkin/CoRead-weread.git
+git clone --branch candidate/0.6.2 https://github.com/rainmanpumpkin/CoRead-weread.git
 cd CoRead-weread
 node receiver/index.js
 ```
@@ -16,7 +16,7 @@ node receiver/index.js
 2. 从 Chrome 工具栏打开 CoRead 侧栏。在「连接设置 → 接收端配对」点「选择文件」，选中接收端生成的 `receiver/inbox/.auth-token`。自定义 `COREAD_DATA_DIR` 时，令牌在该目录的 `inbox/.auth-token`。如果接收端通过 `COREAD_AUTH_TOKEN` 启动，请粘贴该变量的值。令牌保存在当前 Chrome 个人资料中。
 3. 打开「连接设置 → 模型 API」，选择服务商，填写 API 密钥。接口地址和模型名称可留空使用服务商默认值，也可自行填写。点击「测试连接」确认接口能返回测试文本，再点「保存」。本地无密钥接口可保持「不使用密钥」。
 4. 另开终端，从项目目录运行 `cd agent`，再运行 `npm start`。第一次运行或更换接口、模型后，在「模型 API」中核对已加载的地址和模型，点「确认使用此模型」。保存期间已经开始的请求可以在原接口完成；等待中的请求会保留，直到助手重启并加载已确认的设置。
-5. 打开 [微信读书网页版](https://weread.qq.com/) 并进入一本书。在正文选段，点「共读」并发送；也可以在侧栏发消息。发送失败时草稿会留在输入框；发送成功但模型未回复时，可用消息旁的「重试」。
+5. 打开 [微信读书网页版](https://weread.qq.com/) 并进入一本书。在正文选段，点「共读」并发送；也可以在侧栏发消息。侧栏会在已接收的选段或消息下显示等待原因；回复失败后可在该条回复旁点「重试」。如果发送结果未确认，原内容会留在输入框供你确认或重发。
 
 已有 `agent/.env` 的安装可继续使用该文件启动。首次升级时，CoRead 无法确认旧助手实际用过的接口和模型，因此先保留队列，等你核对并确认。若要保留 0.6.1 的预设，Hy4 可显式设置 `COREAD_API_BASE=https://api.hunyuan.cloud.tencent.com/v1`，MiniMax 可设置 `COREAD_API_BASE=https://api.minimax.chat/v1` 和 `COREAD_MODEL=MiniMax-M2.7`，Gemini 可设置 `COREAD_MODEL=gemini-3-flash`。侧栏保存后，以数据目录下的 `inbox/model-settings.json` 为准。密钥保存在本机的私有文件中，不会回填到侧栏或写入 Chrome 存储。`agent/.env` 不会被修改。使用自定义 `COREAD_DATA_DIR` 时，两个进程请使用同一个绝对路径。
 

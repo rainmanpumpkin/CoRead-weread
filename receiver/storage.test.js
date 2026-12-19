@@ -190,10 +190,11 @@ test('SQLite cutover and legacy export preserve authenticated history, retry and
   migrate('import')
   const active = await receiver(source, 'sqlite')
   assert.deepEqual(await active.history(), legacyHistory)
+  const exchanges = async () => (await active.request(`/state?bookId=${context.bookId}&exchangeState=1`)).data.exchanges
+  assert.deepEqual(await exchanges(), { pending: [], retryable: [] })
   assert.equal((await active.request('/chat', { ...context, id: 'legacy-0', content: 'alias collision' })).status, 409)
   // With no wake-up event, normal polling must still pick up committed work.
   await mkdir(path.join(inbox, SQLITE_QUEUE_WAKE))
-  const sqliteAgent = agent(source, 'sqlite')
   const share = { ...context, id: 'share', selectedText: '她把收据留在桌上。', characterId: 'default', receipt: true }
   const receipt = await active.request('/annotation', share)
   assert.equal(receipt.status, 200)
@@ -201,7 +202,10 @@ test('SQLite cutover and legacy export preserve authenticated history, retry and
   assert.deepEqual(await active.request('/annotation', { ...share, chapterUid: '102', selectedText: 'changed excerpt' }), receipt)
   assert.deepEqual(await active.request('/request-status?kind=annotation&id=share'), receipt)
   assert.equal((await active.request('/chat', { ...context, id: 'fail', content: 'fails' })).status, 200)
+  assert.deepEqual(await exchanges(), { pending: ['annotation:share', 'chat:fail'], retryable: [] })
+  const sqliteAgent = agent(source, 'sqlite')
   await waitFor('failed model reply', async () => (await active.history()).some(row => row.requestId === 'chat:fail' && row.kind === 'error'))
+  assert.deepEqual(await exchanges(), { pending: [], retryable: ['chat:fail'] })
   const retry = () => active.request('/retry', { bookId: context.bookId, requestId: 'chat:fail' })
   assert.deepEqual((await Promise.all([retry(), retry()])).map(result => result.status), [200, 200])
   await waitFor('retry completed', async () => (await active.history()).some(row => row.role === 'assistant' && row.requestId?.startsWith('chat:retry-')))

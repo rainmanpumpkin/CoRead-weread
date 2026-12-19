@@ -11,6 +11,8 @@ const sidebar = read('./sidebar.js').replace(/^import .*\n/u, '')
 const worker = read('./service_worker.js')
 const sidebarUrl = 'chrome-extension://fixture/sidebar.html'
 const success = data => ({ ok: true, data })
+const currentWorker = success({ protocol: 2 })
+const emptySession = { get: async () => ({}), set: async () => {} }
 const state = success({ agent: 'ready', bookId: '', messages: [] })
 
 function openPanel(sendMessage, store) {
@@ -44,7 +46,7 @@ function watchText(node) {
 }
 
 test('stale worker responses do not let a poll overwrite the reload diagnosis', async () => {
-  for (const reply of [null, { ok: false }, success({ version: '0.5.1' }), new Error('invalid context')]) {
+  for (const reply of [null, { ok: false }, success({ version: '0.5.1' }), success({ version: '0.6.2', token: true }), new Error('invalid context')]) {
     let stateCalls = 0
     const panel = openPanel(async ({ action }) => {
       if (action === 'state') { stateCalls++; return { ok: false, status: 401 } }
@@ -62,7 +64,7 @@ test('send keeps the draft and request ID through generated transient failures',
   for (const status of [undefined, 401, 503]) for (const count of [1, 3]) {
     const attempts = []
     const panel = openPanel(async message => {
-      if (message.action === 'version') return success({ token: true })
+      if (message.action === 'version') return currentWorker
       if (message.action === 'state') return state
       attempts.push(message)
       return attempts.length <= count ? { ok: false, status } : success({ received: true })
@@ -93,7 +95,7 @@ test('model approval is for the loaded destination and is blocked by unsaved or 
   const settings = { revision: 'revision-a', provider: 'openrouter', model: 'vendor/approved-model', base: '', path: '', hasKey: true }
   const approvals = []
   const panel = openPanel(async message => {
-    if (message.action === 'version') return success({ token: true })
+    if (message.action === 'version') return currentWorker
     if (message.action === 'state') return success({ ...state.data, model: active })
     if (message.action === 'modelSettings') return success({ ...settings, active })
     if (message.action === 'approveModelRoute') {
@@ -139,7 +141,7 @@ test('pairing reports success or rejection after pasted and file inputs, even ac
     let finishOldPoll
     let calls = 0
     const panel = openPanel(async ({ action }) => {
-      if (action === 'version') return success({ token: true })
+      if (action === 'version') return currentWorker
       if (++calls === 2) return new Promise(resolve => { finishOldPoll = resolve })
       return saved === token ? state : { ok: false, status: 401 }
     }, async ({ authToken }) => { saved = authToken })
@@ -167,7 +169,7 @@ test('pairing reports success or rejection after pasted and file inputs, even ac
 
 test('pairing opens when an unavailable receiver first asks for a token, but respects dismissal', async () => {
   let reply = { ok: false, status: 503 }
-  const panel = openPanel(async ({ action }) => action === 'version' ? success({ token: true }) : reply)
+  const panel = openPanel(async ({ action }) => action === 'version' ? currentWorker : reply)
   const settings = panel.get('pairing')
   const token = panel.get('pairing-token')
   settings.append(token)
@@ -208,7 +210,7 @@ test('pairing opens when an unavailable receiver first asks for a token, but res
 
 test('repeated connection failures do not rewrite the live status until the diagnosis changes', async () => {
   let reply = state
-  const panel = openPanel(async ({ action }) => action === 'version' ? success({ token: true }) : reply)
+  const panel = openPanel(async ({ action }) => action === 'version' ? currentWorker : reply)
   await setImmediate()
   const updates = watchText(panel.get('status'))
   for (const result of [{ ok: false }, { ok: false }, { ok: false, status: 503 }, { ok: false, status: 503 }, state]) {
@@ -223,15 +225,15 @@ test('worker forwards exactly the current stored token and only exposes pairing 
   let token
   let headers
   runInNewContext(worker, { AbortSignal, URL, URLSearchParams,
-    fetch: async (_url, options) => { headers = options.headers; return { ok: true, json: async () => ({ messages: [] }) } },
+    fetch: async (_url, options) => { headers = options.headers; return { ok: true, json: async () => ({ protocol: 2, messages: [] }) } },
     chrome: { runtime: { getURL: () => sidebarUrl, getManifest: () => ({ version: 'test' }), onMessage: { addListener(fn) { listener = fn } } },
       tabs: { query: async () => [] }, windows: { onRemoved: { addListener() {} } },
-      sidePanel: { setPanelBehavior: async () => {} }, storage: { local: { get: async () => ({ authToken: token }) } } },
+      sidePanel: { setPanelBehavior: async () => {} }, storage: { local: { get: async () => ({ authToken: token }) }, session: emptySession } },
   })
   const send = (action, url = sidebarUrl) => new Promise(resolve => listener({ action }, { url }, resolve))
   assert.equal((await send('version', 'https://weread.qq.com/')).ok, false)
   assert.equal((await send('modelSettings', 'https://weread.qq.com/web/reader/example')).ok, false)
-  assert.equal((await send('version')).data.token, true)
+  assert.equal((await send('version')).data.protocol, 2)
   for (const value of [undefined, 'token-1', 'different_token-2', undefined]) {
     token = value
     assert.equal((await send('state')).ok, true)
@@ -244,7 +246,7 @@ test('the last token submission wins over delayed file reads and storage writes'
     const gate = deferred()
     const writes = []
     let saved
-    const panel = openPanel(async ({ action }) => action === 'version' ? success({ token: true }) :
+    const panel = openPanel(async ({ action }) => action === 'version' ? currentWorker :
       saved === 'latest' ? state : { ok: false, status: 401 }, async ({ authToken }) => {
       writes.push(authToken)
       if (delay === 'storage' && authToken === 'earlier') await gate.promise
@@ -312,7 +314,7 @@ test('transcript updates reused keys and retains focus on surviving actions', as
     const reply = { key: 'reply-1', role: 'assistant', requestId: original.requestId, content: 'before replacement',
       kind: action === 'retry' ? 'error' : undefined }
     let items = [original, reply]
-    const panel = openPanel(async ({ action }) => action === 'version' ? success({ token: true }) :
+    const panel = openPanel(async ({ action }) => action === 'version' ? currentWorker :
       success({ bookId: 'book', messages: items }))
     await setImmediate()
     const transcript = panel.get('messages')
@@ -347,7 +349,7 @@ test('the sidebar announces only new replies and failures without moving focus',
   const failed = { key: 'reply-3', role: 'assistant', kind: 'error', requestId: original.requestId, content: 'Try again' }
   const note = { key: 'reply-4', role: 'assistant', kind: 'note', content: 'New note' }
   let items = [earlier, original]
-  const send = async ({ action }) => action === 'version' ? success({ token: true }) :
+  const send = async ({ action }) => action === 'version' ? currentWorker :
     success({ bookId: 'book', readerTabId: 5, messages: items })
   const panel = openPanel(send)
   const announcements = watchText(panel.get('reply-status'))
@@ -384,10 +386,51 @@ test('the sidebar announces only new replies and failures without moving focus',
   assert.match(reopened.get('messages').textContent, /Try again/u)
 })
 
+test('a first snapshot announces the reply to a passage sent from the reader only once', async () => {
+  const id = 'annotation:fresh'
+  const items = [
+    { key: 'reply-1', role: 'assistant', requestId: 'chat:history', content: 'Unrelated history' },
+    { key: 'reply-2', role: 'assistant', requestId: id, content: 'Reply to the passage' },
+  ]
+  let initiated = [id]
+  const send = async ({ action, ids }) => {
+    if (action === 'version') return currentWorker
+    if (action === 'seenReplies') { initiated = initiated.filter(id => !ids.includes(id)); return success(true) }
+    return success({ bookId: 'book', readerTabId: 5, messages: items, initiated })
+  }
+  const panel = openPanel(send)
+  const announcements = watchText(panel.get('reply-status'))
+  await setImmediate()
+  await panel.poll()
+  assert.deepEqual(announcements, ['共读搭子：Reply to the passage'])
+  assert.deepEqual(initiated, [])
+  const reopened = openPanel(send)
+  await setImmediate()
+  assert.equal(reopened.get('reply-status').textContent, '')
+})
+
+test('an accepted exchange shows its wait reason even when only connection metadata changes', async () => {
+  const original = { key: 'annotation-1', role: 'annotation', requestId: 'annotation:1', selectedText: 'Passage' }
+  let reply = success({ bookId: 'book', agent: 'approval', historyRevision: 'a', messages: [original],
+    exchanges: { pending: [original.requestId], retryable: [] } })
+  const panel = openPanel(async ({ action }) => action === 'version' ? currentWorker : reply)
+  await setImmediate()
+  assert.match(panel.get('messages').textContent, /已接收 · 等待确认模型/u)
+  reply = success({ ...reply.data, agent: 'working', historyUnchanged: true, messages: undefined })
+  await panel.poll()
+  assert.match(panel.get('messages').textContent, /已接收 · 等待回复/u)
+  const failed = { key: 'reply-2', role: 'assistant', requestId: original.requestId, kind: 'error', content: 'No reply' }
+  reply = success({ ...reply.data, historyUnchanged: false, historyRevision: 'b', messages: [failed],
+    exchanges: { pending: [], retryable: [original.requestId] } })
+  await panel.poll()
+  assert.equal(panel.get('messages').querySelector('button').textContent, '重试')
+  assert.doesNotMatch(panel.get('messages').textContent, /等待回复/u)
+})
+
 test('book and tab changes and reconnects silently establish conversation history', async () => {
   const reply = (key, content) => ({ key, role: 'assistant', content })
   let next = success({ bookId: 'first', readerTabId: 5, historyRevision: 'a', messages: [] })
-  const panel = openPanel(async ({ action }) => action === 'version' ? success({ token: true }) : next)
+  const panel = openPanel(async ({ action }) => action === 'version' ? currentWorker : next)
   await setImmediate()
   const live = panel.get('reply-status')
   const show = async (bookId, readerTabId, historyRevision, messages) => {
@@ -427,7 +470,7 @@ test('reader navigation discards an in-flight poll before it can announce the ol
     const pending = deferred()
     const history = (bookId, readerTabId, messages) => success({ bookId, readerTabId, messages })
     let next = history('book', 5, [])
-    const panel = openPanel(async ({ action }) => action === 'version' ? success({ token: true }) : next)
+    const panel = openPanel(async ({ action }) => action === 'version' ? currentWorker : next)
     const updates = watchText(panel.get('reply-status'))
     await setImmediate()
     next = pending.promise
@@ -453,7 +496,7 @@ test('a late retry or send failure cannot take feedback or focus from another bo
     const error = { key: 'reply-1', role: 'assistant', requestId: original.requestId, kind: 'error', content: 'failed' }
     let submitted
     const panel = openPanel(async message => {
-      if (message.action === 'version') return success({ token: true })
+      if (message.action === 'version') return currentWorker
       if (message.action === 'state') return success({ bookId: activeBook, messages: [original, error] })
       submitted = message
       return pending.promise
@@ -486,7 +529,7 @@ test('retry keeps its keyboard position until the transcript removes the action'
   let retry = deferred()
   let attempts = 0
   const panel = openPanel(async ({ action }) => {
-    if (action === 'version') return success({ token: true })
+    if (action === 'version') return currentWorker
     if (action === 'state') return success({ bookId: 'book', messages: items })
     assert.equal(action, 'retry')
     attempts++
@@ -506,7 +549,7 @@ test('retry keeps its keyboard position until the transcript removes the action'
   assert.equal(panel.document.activeElement, control)
   retry.resolve({ ok: false, status: 503 })
   await failed
-  assert.match(panel.get('feedback').textContent, /重试失败/u)
+  assert.match(control.textContent, /重试失败/u)
   assert.equal(control.getAttribute('aria-disabled'), undefined)
   assert.equal(panel.document.activeElement, control)
 
@@ -525,7 +568,7 @@ test('refreshing a stale reader preserves focus on failure and moves it when the
   let reload = deferred()
   let attempts = 0
   const panel = openPanel(async ({ action, bookId, readerTabId }) => {
-    if (action === 'version') return success({ token: true })
+    if (action === 'version') return currentWorker
     if (action === 'state') return success({ bookId: 'book', agent: 'ready', readerReady, readerTabId: 5, messages: [] })
     assert.equal(action, 'reloadReader')
     assert.equal(bookId, 'book')
@@ -575,12 +618,12 @@ test('reader recovery rejects a different tab or book, even in the same window',
   const active = new Map([[1, target], [2, { id: 9, url: readerUrl }]])
   const reloaded = []
   runInNewContext(worker, { AbortSignal, URL, URLSearchParams,
-    fetch: async () => ({ ok: true, json: async () => ({ messages: [] }) }),
+    fetch: async () => ({ ok: true, json: async () => ({ protocol: 2, messages: [] }) }),
     chrome: {
       runtime: { getURL: () => sidebarUrl, onMessage: { addListener(fn) { listen = fn } } },
       tabs: { query: async ({ windowId }) => [active.get(windowId)], sendMessage: async () => null,
         reload: async id => { reloaded.push(id) } },
-      storage: { local: { get: async () => ({}) } }, windows: { onRemoved: { addListener() {} } },
+      storage: { local: { get: async () => ({}) }, session: emptySession }, windows: { onRemoved: { addListener() {} } },
       sidePanel: { setPanelBehavior: async () => {} },
     },
   })
@@ -604,7 +647,7 @@ test('late reader recovery feedback stays out of another tab showing the same bo
     const pending = deferred()
     let readerTabId = 5
     const panel = openPanel(async ({ action }) => {
-      if (action === 'version') return success({ token: true })
+      if (action === 'version') return currentWorker
       if (action === 'state') return success({ bookId: 'book', readerTabId, readerReady: false, messages: [] })
       return pending.promise
     })
@@ -626,7 +669,7 @@ test('conditional history retains rows while metadata changes and resets across 
       messages: [{ key: 'reply-1', role: 'assistant', content }] })
     let reply = full('receiver-a:one')
     const panel = openPanel(async message => {
-      if (message.action === 'version') return success({ token: true })
+      if (message.action === 'version') return currentWorker
       calls.push(message)
       return reply
     })
@@ -660,11 +703,11 @@ test('the worker forwards a revision only for the active raw book', async () => 
   const queries = []
   runInNewContext(worker, { AbortSignal, URL, URLSearchParams, fetch: async url => {
     queries.push(new URL(url).searchParams)
-    return { ok: true, json: async () => ({ messages: [] }) }
+    return { ok: true, json: async () => ({ protocol: 2, messages: [] }) }
   }, chrome: {
     runtime: { getURL: () => sidebarUrl, onMessage: { addListener(fn) { listen = fn } } },
     tabs: { query: async () => [{ id: 5, url: `https://weread.qq.com/web/reader/${book}` }], sendMessage: async () => ({}) },
-    storage: { local: { get: async () => ({}) } }, windows: { onRemoved: { addListener() {} } },
+    storage: { local: { get: async () => ({}) }, session: emptySession }, windows: { onRemoved: { addListener() {} } },
     sidePanel: { setPanelBehavior: async () => {} },
   } })
   for (const raw of ['book', 'bookk0123456789abcdef', 'other', 'book']) {
@@ -678,6 +721,31 @@ test('the worker forwards a revision only for the active raw book', async () => 
   assert.equal(queries.at(-1).has('historyRevision'), false)
 })
 
+test('an old receiver cannot accept a passage or impersonate a compatible state', async () => {
+  let listen
+  let receiverHasReceipts = false
+  const calls = []
+  runInNewContext(worker, { AbortSignal, URL, URLSearchParams, fetch: async url => {
+    const path = new URL(url).pathname
+    calls.push(path)
+    if (path === '/request-status' && !receiverHasReceipts) return { ok: false, status: 404 }
+    if (path === '/request-status') return { ok: true, json: async () => ({ accepted: null }) }
+    return { ok: true, json: async () => ({ messages: [], activeId: 'default', profiles: [] }) }
+  }, chrome: {
+    runtime: { getURL: () => sidebarUrl, onMessage: { addListener(fn) { listen = fn } } },
+    tabs: { query: async () => [] }, storage: { local: { get: async () => ({}) } },
+    windows: { onRemoved: { addListener() {} } }, sidePanel: { setPanelBehavior: async () => {} },
+  } })
+  const send = (message, sender) => new Promise(resolve => listen(message, sender, resolve))
+  const reader = { url: 'https://weread.qq.com/web/reader/book', tab: { id: 5, windowId: 1 }, frameId: 0 }
+  assert.equal((await send({ action: 'state' }, { url: sidebarUrl })).status, 426)
+  assert.equal((await send({ action: 'annotationTarget' }, reader)).status, 426)
+  assert.equal((await send({ action: 'annotation', data: { id: 'a' } }, reader)).status, 426)
+  receiverHasReceipts = true
+  assert.equal((await send({ action: 'annotation', data: { id: 'b' } }, reader)).status, 426)
+  assert.deepEqual(calls, ['/state', '/characters', '/request-status', '/request-status'])
+})
+
 test('a chat resend checks acceptance without posting to a changed or stale chapter', async () => {
   let listen
   let context = { chapter: '同名章', chapterUid: 'first', view: 'first' }
@@ -685,12 +753,12 @@ test('a chat resend checks acceptance without posting to a changed or stale chap
   let accepted = null
   runInNewContext(worker, { AbortSignal, URL, URLSearchParams, fetch: async (url, options) => {
     const path = new URL(url).pathname
-    calls.push({ path, body: options.body && JSON.parse(options.body) })
-    return { ok: true, json: async () => ({ accepted }) }
+    calls.push({ path, query: new URL(url).search, body: options.body && JSON.parse(options.body) })
+    return { ok: true, json: async () => ({ protocol: 2, accepted }) }
   }, chrome: {
     runtime: { getURL: () => sidebarUrl, onMessage: { addListener(fn) { listen = fn } } },
     tabs: { query: async () => [{ id: 5, url: 'https://weread.qq.com/web/reader/book' }], sendMessage: async () => context },
-    storage: { local: { get: async () => ({}) } }, windows: { onRemoved: { addListener() {} } },
+    storage: { local: { get: async () => ({}) }, session: emptySession }, windows: { onRemoved: { addListener() {} } },
     sidePanel: { setPanelBehavior: async () => {} },
   } })
   const draft = { action: 'chat', id: 'first', bookId: 'book', readerTabId: 5, context, characterId: 'first-role', content: 'Reader draft' }
@@ -709,7 +777,7 @@ test('a chat resend checks acceptance without posting to a changed or stale chap
   assert.equal((await send({ ...draft, context: noUid })).status, 409)
   accepted = { requestId: 'chat:first', chapterUid: 'first' }
   assert.deepEqual((await send()).data.accepted, accepted)
-  assert.equal(calls.filter(call => call.path === '/chat').length, 1)
+  assert.deepEqual(calls.filter(call => call.path === '/chat').map(call => call.query), ['?receipt=2'])
 })
 
 test('concurrent passage captures preserve the per-window cap and dedupe by chapter identity', async () => {
