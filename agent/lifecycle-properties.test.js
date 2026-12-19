@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { fork, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { appendFile, cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { appendFile, cp, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
@@ -10,6 +10,10 @@ import { fileURLToPath } from 'node:url'
 
 const agentPath = fileURLToPath(new URL('./index.js', import.meta.url))
 const receiverPath = fileURLToPath(new URL('../receiver/index.js', import.meta.url))
+const storagePath = fileURLToPath(new URL('../receiver/scripts/storage.js', import.meta.url))
+const sqliteSupported = Boolean((await import('node:sqlite').catch(error => {
+  if (error.code !== 'ERR_UNKNOWN_BUILTIN_MODULE') throw error
+}))?.StatementSync.prototype.iterate)
 const now = Date.UTC(2026, 0, 1, 12)
 const book = { bookId: 'fixture-book', bookTitle: '共读测试', chapter: '第一章' }
 const streams = {
@@ -133,7 +137,7 @@ async function sandbox(t, { defaultData = false } = {}) {
       assert.fail(`Did not observe ${description}; ${requests.length} model calls; agent stderr: ${stderr}`)
     }
     const agent = {
-      requests, stop, waitFor, closed,
+      requests, stop, waitFor, closed, exited,
       get stdout() { return stdout },
       get stderr() { return stderr },
       request: index => waitFor(`model request ${index + 1}`, () => requests[index]),
@@ -295,6 +299,56 @@ test('a graceful shutdown during inference leaves both queue heads for the next 
     [annotation, chat].map(({ requestId, marker }) => [requestId, `回复 ${marker}`]))
   assert.equal(restarted.requests.length, 2)
   assert.equal(JSON.parse(await fixture.read('agent-status.json')).busy, false)
+})
+
+test('only one assistant owns a data root, including concurrent takeover after a crash', { timeout: 8_000 }, async t => {
+  for (const backend of ['jsonl', 'sqlite']) await t.test(backend, { skip: backend === 'sqlite' && !sqliteSupported }, async child => {
+    const fixture = await sandbox(child)
+    const [chat] = queued('chat', [now])
+    await fixture.append('chat', [chat.row])
+    if (backend === 'sqlite') {
+      const importer = spawn(process.execPath, [...process.execArgv, storagePath, 'import'], {
+        env: { COREAD_DATA_DIR: fixture.dir }, stdio: 'ignore',
+      })
+      assert.deepEqual(await once(importer, 'exit'), [0, null])
+    }
+    const alias = path.join(fixture.dir, 'alias')
+    await symlink(fixture.dir, alias, 'junction')
+    async function startTogether() {
+      const agents = [fixture.dir, alias].map(COREAD_DATA_DIR => fixture.start({ COREAD_DATA_DIR, COREAD_STORAGE: backend }))
+      const refused = await Promise.race(agents.map(async agent => {
+        assert.deepEqual(await agent.exited, [1, null])
+        return agent
+      }))
+      await refused.closed
+      assert.match(refused.stderr, /共读助手已在此数据目录运行/u)
+      assert.equal(refused.requests.length, 0)
+      assert.doesNotMatch(refused.stdout, /已启动/u)
+      const owner = agents.find(agent => agent !== refused)
+      const request = await owner.request(0)
+      assert.match(request.payload.messages.at(-1).content, /chat-0/u)
+      assert.equal(JSON.parse(await fixture.read('agent-status.json')).busy, true)
+      return { owner, request }
+    }
+
+    const first = await startTogether()
+    assert.deepEqual(await first.owner.stop('SIGKILL'), [null, 'SIGKILL'])
+    const resumed = await startTogether()
+    await resumed.owner.respond(resumed.request, '恢复了这条回复。')
+    assert.deepEqual(await resumed.owner.stop(), [0, null])
+    assert.equal(await fixture.read('agent-status.json'), '')
+    if (backend === 'sqlite') {
+      const { openConversationStore } = await import('../shared/store.js')
+      const store = openConversationStore(fixture.dir)
+      try {
+        assert.deepEqual(store.rows('reply').map(row => row.requestId), [chat.requestId])
+        assert.equal(store.next(), undefined)
+      } finally { store.close() }
+    } else {
+      assert.deepEqual((await fixture.readRows(replyFile)).map(row => row.requestId), [chat.requestId])
+      assert.equal(await fixture.read(streams.chat.cursor), '1')
+    }
+  })
 })
 
 test('polling picks up both JSONL streams after the queue watcher fails', { concurrency: 2 }, async t => {

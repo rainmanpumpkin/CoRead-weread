@@ -18,6 +18,7 @@ import { createModelClient, ModelConfigError, resolveConfig } from './model-clie
 import { approvedRoute, effectiveModelEnv, inheritLegacyRoute, modelRoute, savedModelSettings } from './model-settings.js'
 import { errorSummary, replyLog } from './logging.js'
 import { referenceNotes } from './memory-notes.js'
+import { claimAssistant } from './ownership.js'
 import { shareBefore, threadKey } from './threads.js'
 
 // Runtime data is private; keep new files and directories owner-only.
@@ -59,6 +60,8 @@ let route
 let modelRevision = null
 let store
 try {
+  fs.mkdirSync(CHARACTER_JOBS, { recursive: true, mode: 0o700 })
+  claimAssistant()
   store = await configuredConversationStore()
   const saved = savedModelSettings()
   modelRevision = saved?.revision ?? null
@@ -269,7 +272,6 @@ function directInput() {
 }
 
 async function main() {
-  fs.mkdirSync(CHARACTER_JOBS, { recursive: true, mode: 0o700 })
   if (route && modelRevision === null) inheritLegacyRoute(route.id)
   try { sweepStaleFiles() } catch { /* maintenance must never block startup */ }
   const rl = directInput()
